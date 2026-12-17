@@ -198,13 +198,15 @@ test_pqalgo_is_mtl_mode_algorithm(void)
 static void
 test_pqalgo_verify_mtl_full_signature()
 {
-    uint8_t full_buffer[] = {0x01, 0xaa, 0xaa, 0xaa, 0xaa};
-    uint8_t condensed_buffer[] = {0x00, 0x55, 0x55, 0x55, 0x55};
-    uint8_t bad_buffer[] = {0x03, 0xee, 0xee, 0xee, 0xee};
+    // test is now by length, rather than type
+    uint8_t short_buffer[] = {0x00, 0x00, 0xaa, 0xaa, 0xaa};
 
-    unit_assert(pqalgo_verify_mtl_full_signature(full_buffer) == 1);
-    unit_assert(pqalgo_verify_mtl_full_signature(condensed_buffer) == 0);
-    unit_assert(pqalgo_verify_mtl_full_signature(bad_buffer) == 0);
+    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0], pqctest_full_sig_buffer_len, 19) == 1);
+    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_condensed_sig_buffer[0], pqctest_condensed_sig_buffer_len, 19) == 0);
+    unit_assert(pqalgo_verify_mtl_full_signature(short_buffer, sizeof(short_buffer), 19) == 0);
+    unit_assert(pqalgo_verify_mtl_full_signature(NULL, pqctest_full_sig_buffer_len, 19) == 0);
+    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0], 0, 19) == 0);
+    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0], pqctest_full_sig_buffer_len, 0) == 0);    
 }
 
 /**
@@ -234,7 +236,7 @@ test_pqalgo_verify_rrsig_mtl_raw()
     sldns_buffer_write(message, &pqctest_message_buffer[0], pqctest_message_buffer_len);
 
     // Get the algorithm properties including ID
-    PQC_DNSSEC_ALGOS* alg = val_algo_props("ML-DSA-44-MTL-SHAKE-128");
+    PQC_DNSSEC_ALGOS* alg = val_algo_props("MTL-ML-DSA-44");
     unit_assert(alg != NULL);
 
     // Verify the raw signature verifies with correct parameters
@@ -319,14 +321,14 @@ test_pqalgo_verify_rrsig_mtl_ladder()
 
 
     // Get the algorithm properties including ID
-    PQC_DNSSEC_ALGOS* alg = val_algo_props("ML-DSA-44-MTL-SHAKE-128");
+    PQC_DNSSEC_ALGOS* alg = val_algo_props("MTL-ML-DSA-44");
     unit_assert(alg != NULL);
     PQC_DNSSEC_ALGOS* alg_base = val_algo_props("ML-DSA-44");
     unit_assert(alg != NULL);
-    PQC_DNSSEC_ALGOS* alg_lvl5 = val_algo_props("ML-DSA-87-MTL-SHAKE-256");
+    PQC_DNSSEC_ALGOS* alg_lvl5 = val_algo_props("MTL-ML-DSA-87");
     unit_assert(alg != NULL);
-    PQC_DNSSEC_ALGOS* alg_sha = val_algo_props("SLH-DSA-SHA2-128s-MTL-SHA2-128");
-    unit_assert(alg_sha != NULL);
+    PQC_DNSSEC_ALGOS* alg_slh = val_algo_props("MTL-SLH-DSA-SHAKE-128s");
+    unit_assert(alg_slh != NULL);
 
     // Use the full signature buffer from the include as it is very large
     unit_assert(pqalgo_verify_rrsig_mtl_ladder(&pqctest_full_sig_buffer[0],
@@ -389,7 +391,7 @@ test_pqalgo_verify_rrsig_mtl_ladder()
                                                pqctest_full_sig_buffer_len,
                                                &pqctest_pubkey_buffer[0],
                                                pqctest_pubkey_buffer_len,
-                                               alg_sha->number,
+                                               alg_slh->number,
                                                env,
                                                &signer_name) == LDNS_STATUS_CRYPTO_BOGUS);
     ladder_cache_clear(env->ladder_cache);
@@ -436,10 +438,10 @@ test_pqalgo_verify_rrsig()
     bad_sig_message = sldns_buffer_new(pqctest_bad_message_buffer_len);
     sldns_buffer_write(bad_sig_message, &pqctest_bad_message_buffer[0], pqctest_bad_message_buffer_len);
 
-    PQC_DNSSEC_ALGOS* alg = val_algo_props("ML-DSA-44-MTL-SHAKE-128");
+    PQC_DNSSEC_ALGOS* alg = val_algo_props("MTL-ML-DSA-44");
     unit_assert(alg != NULL);
-    PQC_DNSSEC_ALGOS* alg_sha = val_algo_props("SLH-DSA-SHA2-128s-MTL-SHA2-128");
-    unit_assert(alg_sha != NULL);
+    PQC_DNSSEC_ALGOS* alg_slh = val_algo_props("MTL-SLH-DSA-SHAKE-128s");
+    unit_assert(alg_slh != NULL);
 
     // Verify that a full signature works
     unit_assert(pqalgo_verify_rrsig(sig_message,
@@ -510,7 +512,7 @@ test_pqalgo_verify_rrsig()
                                     pqctest_full_sig_buffer_len,
                                     &pqctest_pubkey_buffer[0],
                                     pqctest_pubkey_buffer_len,
-                                    alg_sha->number,
+                                    alg_slh->number,
                                     env) == sec_status_bogus);
 
     // Verify with a bad key
@@ -569,7 +571,6 @@ test_pqalgo_verify_rrsig()
 /** test post-quantum MTL code */
 void pqalgo_test(void)
 {
-    unit_show_feature("post-quantum DNSSEC");
     test_bytes_to_uint32();
     test_pqalgo_is_post_quantum_algorithm();
     test_pqalgo_is_mtl_mode_algorithm();

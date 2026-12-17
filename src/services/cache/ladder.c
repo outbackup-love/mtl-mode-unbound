@@ -200,7 +200,6 @@ int ladder_buffer_get_right_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size, 
  */
 int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff, size_t hash_size, struct domain_name *signer_name)
 {
-	uint8_t new_record = 0;
 	MTLLIB_BUFFER *cache_ladder = NULL;
 	struct ladder_cache_key *key = NULL;
 	struct ladder_cache_key lookup_key;
@@ -228,63 +227,40 @@ int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff, size
 		cache_ladder = (MTLLIB_BUFFER*)e->data;
 		if (ladder_cache_is_ladder_equal(ladder_buff, cache_ladder))
 		{
-			ladder_cache_touch(l, cache_ladder, e, hash_size);
 			lock_rw_unlock(&e->lock);
 			return 2;
 		}
 	}
 
 	// Add the ladder to the cache, or create it if e is NULL
-	if (e == NULL)
-	{
-		key = calloc(1, sizeof(struct ladder_cache_key));
-		if(key == NULL) {
-			return 2;
-		}
-		lock_rw_init(&key->entry.lock);
-		key->entry.hash = h;
-		key->entry.key = key;
-		key->entry.data = NULL;
-
-		key->sid.length = lookup_key.sid.length;
-		memcpy(key->sid.id, lookup_key.sid.id, lookup_key.sid.length);
-
-		key->signer_name.length = lookup_key.signer_name.length;
-		memcpy(key->signer_name.labels, lookup_key.signer_name.labels, lookup_key.signer_name.length);
-
-		lock_rw_wrlock(&key->entry.lock);
-		e = &key->entry;
-		new_record = 1;
-	}
-	else
-	{
-		key = e->key;
+	if (e != NULL) {
+		lock_rw_unlock(&e->lock);
 	}
 
-	if (key->entry.data != NULL)
-	{
-		mtllib_buffer_free(key->entry.data);
-		key->entry.data = NULL;
+	/* Always insert a new entry. If the key exists slabhash_insert swaps 
+	* the data under the write lock and frees the old data and this key. */
+	key = calloc(1, sizeof(struct ladder_cache_key));
+	if (key == NULL) {
+		return 2;
 	}
 
 	MTLLIB_BUFFER* new_rec = NULL;	
 	if (mtllib_buffer_initialize(&new_rec, ladder_buff->buffer_position, NULL) != MTLLIB_OK) {
+		free(key);
 		return 2;
     }
 
 	memcpy(new_rec->buffer_data, ladder_buff->buffer_data, ladder_buff->buffer_position);
 	new_rec->buffer_position = ladder_buff->buffer_position;
+	lock_rw_init(&key->entry.lock);
+	key->entry.hash = h;
+	key->entry.key = key;
 	key->entry.data = new_rec;
-	lock_rw_unlock(&key->entry.lock);
-
-	if (new_record)
-	{
-		slabhash_insert(&l->table, key->entry.hash, &key->entry, new_rec, NULL);
-	}
-	else
-	{
-		ladder_cache_touch(l, new_rec, e, hash_size);
-	}
+	key->sid.length = lookup_key.sid.length;
+	memcpy(key->sid.id, lookup_key.sid.id, lookup_key.sid.length);
+	key->signer_name.length = lookup_key.signer_name.length;
+	memcpy(key->signer_name.labels, lookup_key.signer_name.labels, lookup_key.signer_name.length);
+	slabhash_insert(&l->table, h, &key->entry, new_rec, NULL);
 	return 1;
 }
 
@@ -340,7 +316,7 @@ int ladder_cache_ladder_exists(struct ladder_cache *l, MTLLIB_BUFFER *ref, size_
  * @param l: the ladder cache
  * @param sid: MTL series identifier
  * @param hash_size: length in bytes of the hash (aka security parameter) 
- * @return: MTLLIB_BUFFER pointer or NULL if no ladder
+ * @return: copy of the ladder, or NULL if no ladder. The caller frees it with mtllib_buffer_free.
  */
 MTLLIB_BUFFER* 
 ladder_cache_find_ladder(struct ladder_cache *l, SERIESID* sid, size_t hash_size, struct domain_name *signer_name)
@@ -363,9 +339,16 @@ ladder_cache_find_ladder(struct ladder_cache *l, SERIESID* sid, size_t hash_size
 	/* looks up item with a readlock - no editing! */
 	if ((e = slabhash_lookup(&l->table, h, &cache_key, 0)) != 0)
 	{
-		cache_ladder = (MTLLIB_BUFFER *)e->data;
-		ladder_cache_touch(l, cache_ladder, e, hash_size);
-		lock_rw_unlock(&e->lock);		
+		/* copy while locked: the entry can be replaced or evicted by another thread
+		 * as soon as the lock is released. */
+		MTLLIB_BUFFER *cached = (MTLLIB_BUFFER *)e->data;
+		if (mtllib_buffer_initialize(&cache_ladder, cached->buffer_position, NULL) == MTLLIB_OK) {
+			memcpy(cache_ladder->buffer_data, cached->buffer_data, cached->buffer_position);
+			cache_ladder->buffer_position = cached->buffer_position;
+		} else {
+			cache_ladder = NULL;
+		}
+		lock_rw_unlock(&e->lock);
 	}
 	return cache_ladder;
 }

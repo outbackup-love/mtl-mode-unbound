@@ -93,6 +93,7 @@ tcl_list_insert(struct tcl_list* tcl, struct sockaddr_storage* addr,
 	if(!node)
 		return NULL;
 	lock_quick_init(&node->lock);
+	node->region = tcl->region;
 	node->limit = limit;
 	if(!addr_tree_insert(&tcl->tree, &node->node, addr, addrlen, net)) {
 		if(complain_duplicates)
@@ -191,4 +192,15 @@ tcl_list_get_mem(struct tcl_list* tcl)
 {
 	if(!tcl) return 0;
 	return sizeof(*tcl) + regional_get_mem(tcl->region);
+}
+
+void tcl_list_swap_tree(struct tcl_list* tcl, struct tcl_list* data)
+{
+	/* swap tree and region */
+	rbtree_type oldtree = tcl->tree;
+	struct regional* oldregion = tcl->region;
+	tcl->tree = data->tree;
+	tcl->region = data->region;
+	data->tree = oldtree;
+	data->region = oldregion;
 }

@@ -688,6 +688,38 @@ struct ub_shm_stat_info {
 #define UB_STATS_BUCKET_NUM 40
 /** number of RPZ actions */
 #define UB_STATS_RPZ_ACTION_NUM 10
+/** 
+ * Number of DNSSEC algs stored for in array.
+ * For part of MTL cohort study.
+ */
+#define UB_STATS_ALGO_NUM 256
+/**
+ * Number of bins for number of RRSIGs in a response.
+ * Bin n-1 is for responses with n RRSIGs while the last bin is for
+ * responses with UB_STATS_RRSIG_COUNT_NUM or more RRSIGs
+ * For part of MTL cohort study.
+ */
+#define UB_STATS_RRSIG_COUNT_NUM 16
+
+/**
+ * Statistics for upstream responses that contain RRSIGs, for one bin.
+ * For part of MTL cohort study.
+ */
+struct ub_rrsig_count_stats {
+	/** number of responses */
+	long long responses;
+	/** number of RRSIG records in the responses 
+	(only used for >= UB_STATS_RRSIG_COUNT_NUM) */
+	long long rrsigs;
+	/** total size of response, in bytes of DNS message */
+	long long bytes;
+	/** total size of RRSIG rdata in responses, in bytes */
+	long long rrsig_bytes;
+	/** largest response size from bytes, in bytes */
+	long long max_bytes;
+	/** number of responses received over TCP */
+	long long tcp;
+};
 
 /** per worker statistics. */
 struct ub_server_stats {
@@ -772,6 +804,8 @@ struct ub_server_stats {
 	long long ans_bogus;
 	/** rrsets marked bogus by validator */
 	long long rrset_bogus;
+	/** number of signature validation operations performed by validator */
+	long long val_ops;
 	/** number of queries that have been ratelimited by domain recursion. */
 	long long queries_ratelimited;
 	/** unwanted traffic received on server-facing ports */
@@ -845,6 +879,36 @@ struct ub_server_stats {
 	long long qtls_resume;
 	/** RPZ action stats */
 	long long rpz_action[UB_STATS_RPZ_ACTION_NUM];
+	/** number of bytes in QUIC buffers */
+	long long mem_quic;
+	/** number of queries over (DNS over) QUIC */
+	long long qquic;
+	/** number of queries removed due to discard-timeout */
+	long long num_queries_discard_timeout;
+	/** number of queries removed due to replyaddr limit */
+	long long num_queries_replyaddr_limit;
+	/** number of queries removed due to wait-limit */
+	long long num_queries_wait_limit;
+	/** number of dns error reports generated */
+	long long num_dns_error_reports;
+
+	// For part of MTL cohort study.
+	/** upstream responses where all RRSIGs hae the same algorithm,
+	 * per algorithm, binned by number of RRSIGs */
+	struct ub_rrsig_count_stats rrsig_resp[UB_STATS_ALGO_NUM][UB_STATS_RRSIG_COUNT_NUM];
+	/** upstream responses with RRSIGs of more than one algorithm, binned
+	 * by number of RRSIGs */
+	struct ub_rrsig_count_stats rrsig_resp_mixed[UB_STATS_RRSIG_COUNT_NUM];
+	/** number of RRSIG records in upstream responses, per algorithm */
+	long long rrsig_alg_count[UB_STATS_ALGO_NUM];
+	/** size of RRSIG rdata in upstream responses, per algorithm */
+	long long rrsig_alg_bytes[UB_STATS_ALGO_NUM];
+	/** number of validation operations (RRSIG verifications) that succeeded,
+	 * per DNSSEC algorithm number of the RRSIG */
+	long long val_ops_algo[UB_STATS_ALGO_NUM];
+	/** total time spent in the RRSIG signature verification that succeeded,
+	 * in nanoseconds, per DNSSEC algorithm number of the RRSIG */
+	long long val_time_algo_nanosec[UB_STATS_ALGO_NUM];
 };
 
 /**
@@ -860,6 +924,8 @@ struct ub_stats_info {
 	long long mesh_num_states;
 	/** mesh stats: current number of reply (user) states */
 	long long mesh_num_reply_states;
+	/** mesh stats: current number of reply entries */
+	long long mesh_num_reply_addrs;
 	/** mesh stats: number of reply states overwritten with a new one */
 	long long mesh_jostled;
 	/** mesh stats: number of incoming queries dropped */

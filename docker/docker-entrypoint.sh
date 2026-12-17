@@ -6,7 +6,7 @@ __setup_root_hints() {
     if [ -z ${ROOT_NS_IP} ]
     then
         echo "Automatically setting Registry IP to default"
-        ROOT_NS_IP=192.168.1.50
+        ROOT_NS_IP=192.168.50.50
     else
         echo "Using user value for Registry IP"
     fi

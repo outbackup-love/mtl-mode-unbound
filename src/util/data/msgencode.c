@@ -49,11 +49,32 @@
 #include "util/net_help.h"
 #include "sldns/sbuffer.h"
 #include "services/localzone.h"
+#include "validator/val_pqalgo.h"
+#include "validator/val_pqc_algo.h"
 
 #ifdef HAVE_TIME_H
 #include <time.h>
 #endif
 #include <sys/time.h>
+
+/** EDNS Option data per name */
+typedef struct sigtag_list {
+	/** Identfiter Bytes (Max Size is OpenSSL EVP_MAX_MD_SIZE - 64 bytes) */	
+	uint8_t sid[64];
+	/** Identifier Length */	
+	uint16_t sid_length;
+	/** max index */
+	uint64_t max_ladder_index;
+	/* signer name */
+	struct domain_name signer;
+} sigtag_list;
+
+#define MAX_SIG_TAGS 8
+#define SIGTAG_HASH_LEN 16
+
+typedef struct sigtags {
+	sigtag_list records[MAX_SIG_TAGS* 2];
+} sigtags;
 
 /** return code that means the function ran out of memory. negative so it does
  * not conflict with DNS rcodes. */
@@ -62,6 +83,10 @@
 #define RETVAL_TRUNC	-4
 /** return code that means all is peachy keen. Equal to DNS rcode NOERROR */
 #define RETVAL_OK	0
+/** Max compressions we are willing to perform; more than that will result
+ *  in semi-compressed messages, or truncated even on TCP for huge messages, to
+ *  avoid locking the CPU for long */
+#define MAX_COMPRESSION_PER_MESSAGE 120
 
 /**
  * Data structure to help domain name compression in outgoing messages.
@@ -284,15 +309,17 @@ write_compressed_dname(sldns_buffer* pkt, uint8_t* dname, int labs,
 
 /** compress owner name of RR, return RETVAL_OUTMEM RETVAL_TRUNC */
 static int
-compress_owner(struct ub_packed_rrset_key* key, sldns_buffer* pkt, 
-	struct regional* region, struct compress_tree_node** tree, 
-	size_t owner_pos, uint16_t* owner_ptr, int owner_labs)
+compress_owner(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
+	struct regional* region, struct compress_tree_node** tree,
+	size_t owner_pos, uint16_t* owner_ptr, int owner_labs,
+	size_t* compress_count)
 {
 	struct compress_tree_node* p;
 	struct compress_tree_node** insertpt = NULL;
 	if(!*owner_ptr) {
 		/* compress first time dname */
-		if((p = compress_tree_lookup(tree, key->rk.dname, 
+		if(*compress_count < MAX_COMPRESSION_PER_MESSAGE &&
+			(p = compress_tree_lookup(tree, key->rk.dname,
 			owner_labs, &insertpt))) {
 			if(p->labs == owner_labs) 
 				/* avoid ptr chains, since some software is
@@ -301,6 +328,7 @@ compress_owner(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 			if(!write_compressed_dname(pkt, key->rk.dname, 
 				owner_labs, p))
 				return RETVAL_TRUNC;
+			(*compress_count)++;
 			/* check if typeclass+4 ttl + rdatalen is available */
 			if(sldns_buffer_remaining(pkt) < 4+4+2)
 				return RETVAL_TRUNC;
@@ -313,7 +341,8 @@ compress_owner(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 			if(owner_pos <= PTR_MAX_OFFSET)
 				*owner_ptr = htons(PTR_CREATE(owner_pos));
 		}
-		if(!compress_tree_store(key->rk.dname, owner_labs, 
+		if(*compress_count < MAX_COMPRESSION_PER_MESSAGE &&
+			!compress_tree_store(key->rk.dname, owner_labs,
 			owner_pos, region, p, insertpt))
 			return RETVAL_OUTMEM;
 	} else {
@@ -333,27 +362,31 @@ compress_owner(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 
 /** compress any domain name to the packet, return RETVAL_* */
 static int
-compress_any_dname(uint8_t* dname, sldns_buffer* pkt, int labs, 
-	struct regional* region, struct compress_tree_node** tree)
+compress_any_dname(uint8_t* dname, sldns_buffer* pkt, int labs,
+	struct regional* region, struct compress_tree_node** tree,
+	size_t* compress_count)
 {
 	struct compress_tree_node* p;
 	struct compress_tree_node** insertpt = NULL;
 	size_t pos = sldns_buffer_position(pkt);
-	if((p = compress_tree_lookup(tree, dname, labs, &insertpt))) {
+	if(*compress_count < MAX_COMPRESSION_PER_MESSAGE &&
+		(p = compress_tree_lookup(tree, dname, labs, &insertpt))) {
 		if(!write_compressed_dname(pkt, dname, labs, p))
 			return RETVAL_TRUNC;
 	} else {
 		if(!dname_buffer_write(pkt, dname))
 			return RETVAL_TRUNC;
 	}
-	if(!compress_tree_store(dname, labs, pos, region, p, insertpt))
+	if(*compress_count < MAX_COMPRESSION_PER_MESSAGE &&
+		!compress_tree_store(dname, labs, pos, region, p, insertpt))
 		return RETVAL_OUTMEM;
+	(*compress_count)++;
 	return RETVAL_OK;
 }
 
 /** return true if type needs domain name compression in rdata */
 static const sldns_rr_descriptor*
-type_rdata_compressable(struct ub_packed_rrset_key* key)
+type_rdata_compressible(struct ub_packed_rrset_key* key)
 {
 	uint16_t t = ntohs(key->rk.type);
 	if(sldns_rr_descript(t) && 
@@ -364,9 +397,9 @@ type_rdata_compressable(struct ub_packed_rrset_key* key)
 
 /** compress domain names in rdata, return RETVAL_* */
 static int
-compress_rdata(sldns_buffer* pkt, uint8_t* rdata, size_t todolen, 
-	struct regional* region, struct compress_tree_node** tree, 
-	const sldns_rr_descriptor* desc)
+compress_rdata(sldns_buffer* pkt, uint8_t* rdata, size_t todolen,
+	struct regional* region, struct compress_tree_node** tree,
+	const sldns_rr_descriptor* desc, size_t* compress_count)
 {
 	int labs, r, rdf = 0;
 	size_t dname_len, len, pos = sldns_buffer_position(pkt);
@@ -380,8 +413,8 @@ compress_rdata(sldns_buffer* pkt, uint8_t* rdata, size_t todolen,
 		switch(desc->_wireformat[rdf]) {
 		case LDNS_RDF_TYPE_DNAME:
 			labs = dname_count_size_labels(rdata, &dname_len);
-			if((r=compress_any_dname(rdata, pkt, labs, region, 
-				tree)) != RETVAL_OK)
+			if((r=compress_any_dname(rdata, pkt, labs, region,
+				tree, compress_count)) != RETVAL_OK)
 				return r;
 			rdata += dname_len;
 			todolen -= dname_len;
@@ -444,14 +477,105 @@ rrset_belongs_in_reply(sldns_pkt_section s, uint16_t rrtype, uint16_t qtype,
 	return 1;
 }
 
+/**
+ * Check if a Sigtag handle matches the full signature
+ * @param signed_ladder the signed ladder potion of the rrsig record
+ * @param signed_ladder_len the length of the signed ladder potion of the rrsig record
+ * @param edns the edns option record that contains the sigtags
+ * @param leaf_index the leaf index of the condensed signature
+ * @return 1 if handle matches the ladder, 0 otherwise
+ */
+static uint8_t
+mtl_add_signed_ladder(struct ladder_cache *cache, SERIESID* sid, uint64_t leaf_index, struct domain_name *signer_name, uint16_t hash_size, sigtags** tags_ptr, MTLLIB_BUFFER** ladder) {
+    uint8_t match_found = 1;
+	sigtags *tags = *tags_ptr;
+
+    if((sid == NULL) || (signer_name == NULL) || (tags == NULL) || (hash_size == 0) || (cache == NULL) ) {
+        // Inavlid configuration so no match
+		fprintf(stderr, " !!!!!! ERROR - Input Pointers Null (cache %p)\n", cache);
+        return match_found;
+    }
+
+	// Check if this SID signer and rung are within the range
+	for(int i=0; i<MAX_SIG_TAGS*2; i++) {
+		if((tags->records[i].sid_length != 0) && 
+			(sid->length == tags->records[i].sid_length) && 
+			(memcmp(sid->id, tags->records[i].sid, hash_size*2) == 0) &&
+			(tags->records[i].signer.length == 0 || ( // empty-signer sigtags (i.e. recieved from query, not constructed) match any signer in cache. This may lead to mismatched condensed signatures, which the client should handle (see section "Security Considerations" in draft-hdong-dnsop-ml-dsa-mtl-dnssec-sigtag-ext-02)
+				(signer_name->length == tags->records[i].signer.length) && 
+				(memcmp(signer_name->labels, tags->records[i].signer.labels, signer_name->length) == 0))) && 
+			(tags->records[i].max_ladder_index >= leaf_index)) { // assuming all condensed sigs are updated relative to the latest ladder
+				// When is the handle ok and the client doesn't need a new signature?
+				//   1. When the SID matches, singer matches, and the max index matches
+				//     or
+				//   2. When the SID matches, signer matches, and
+				//      the max index of the handle is less than the current ladder and 
+				//      the leaf index is less than or equal to the max index of the handle
+				//      (e.g. this condensed signature falls within the cached ladder even though it reaches beyond it to a new ladder)			
+				match_found = 0;
+		}
+	}
+
+    // If there was no match need to return 1, but also need to 
+    // save this ladder in the edns list so that future requests are condensed (deuplicated)
+    if (match_found == 1) {
+		*ladder = ladder_cache_find_ladder(cache, sid, hash_size, signer_name);
+		if(*ladder != NULL) {
+			MTL_INDEX right_index;
+			if(ladder_buffer_get_right_index(*ladder, hash_size, &right_index) != 0) {
+				// Ladder buffer error, don't cache this but also don't send condensed
+				return 1;
+			}
+
+			for (int i=0; i<MAX_SIG_TAGS*2; i++) {
+				if (tags->records[i].sid_length == 0) {
+					tags->records[i].max_ladder_index = right_index;
+					memcpy(tags->records[i].sid, sid, hash_size*2);
+					tags->records[i].sid_length = hash_size*2;
+					tags->records[i].signer.length = signer_name->length;
+					memcpy(tags->records[i].signer.labels, signer_name->labels, signer_name->length);
+					break;
+				}
+			}   
+		} 
+    }
+    return match_found;
+}
+
+/**
+ * See if an RRSIG has an MTL signature that is at least as long as its
+ * sibling hash count says. The count comes from the network, so anything else
+ * must not be taken apart by length.
+ * @param rr: RRSIG rdata, with the rdlength in front.
+ * @param len: length of rr.
+ * @return true if it can be split in a condensed signature and a ladder.
+ */
+static int
+mtl_rrsig_is_complete(uint8_t* rr, size_t len)
+{
+	size_t dname_len, condensed_len;
+	if(len <= 20 || !pqalgo_is_mtl_mode_algorithm(rr[4])) {
+		return 0;
+	}
+	dname_len = dname_valid(rr+20, len-20);
+	if(dname_len == 0) {
+		return 0;
+	}
+	condensed_len = val_algo_mtl_sig_buffer_condensed_sig_len(
+		rr+20+dname_len, len-20-dname_len, val_algo_get_hash_size(rr[4]));
+	return condensed_len != 0 && condensed_len <= len-20-dname_len;
+}
+
 /** store rrset in buffer in wireformat, return RETVAL_* */
 static int
 packed_rrset_encode(struct ub_packed_rrset_key* key, sldns_buffer* pkt, 
 	uint16_t* num_rrs, time_t timenow, struct regional* region,
 	int do_data, int do_sig, struct compress_tree_node** tree,
-	sldns_pkt_section s, uint16_t qtype, int dnssec, size_t rr_offset)
+	sldns_pkt_section s, uint16_t qtype, int dnssec, size_t rr_offset,
+	size_t* compress_count, sigtags* tags, struct ladder_cache* lcache)
 {
 	size_t i, j, owner_pos;
+	MTLLIB_BUFFER* ladder = NULL;
 	int r, owner_labs;
 	uint16_t owner_ptr = 0;
 	time_t adjust = 0;
@@ -473,24 +597,32 @@ packed_rrset_encode(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 		adjust = SERVE_ORIGINAL_TTL ? data->ttl_add : timenow;
 
 	if(do_data) {
-		const sldns_rr_descriptor* c = type_rdata_compressable(key);
+		const sldns_rr_descriptor* c = type_rdata_compressible(key);
 		for(i=0; i<data->count; i++) {
 			/* rrset roundrobin */
 			j = (i + rr_offset) % data->count;
-			if((r=compress_owner(key, pkt, region, tree, 
-				owner_pos, &owner_ptr, owner_labs))
-				!= RETVAL_OK)
+			if((r=compress_owner(key, pkt, region, tree,
+				owner_pos, &owner_ptr, owner_labs,
+				compress_count)) != RETVAL_OK)
 				return r;
 			sldns_buffer_write(pkt, &key->rk.type, 2);
 			sldns_buffer_write(pkt, &key->rk.rrset_class, 2);
-			if(data->rr_ttl[j] < adjust)
+			if(key->rk.flags & PACKED_RRSET_UPSTREAM_0TTL) {
+				sldns_buffer_write_u32(pkt, 0);
+			} else if(adjust == 0) {
+				sldns_buffer_write_u32(pkt, data->rr_ttl[j]);
+			} else if(TTL_IS_EXPIRED(data->rr_ttl[j], adjust)) {
 				sldns_buffer_write_u32(pkt,
-					SERVE_EXPIRED?SERVE_EXPIRED_REPLY_TTL:0);
-			else	sldns_buffer_write_u32(pkt, data->rr_ttl[j]-adjust);
+					EXPIRED_REPLY_TTL_CALC(
+					    data->rr_ttl[j], data->ttl_add));
+			} else {
+				sldns_buffer_write_u32(pkt,
+					data->rr_ttl[j] - adjust);
+			}
 			if(c) {
 				if((r=compress_rdata(pkt, data->rr_data[j],
-					data->rr_len[j], region, tree, c))
-					!= RETVAL_OK)
+					data->rr_len[j], region, tree, c,
+					compress_count)) != RETVAL_OK)
 					return r;
 			} else {
 				if(sldns_buffer_remaining(pkt) < data->rr_len[j])
@@ -510,9 +642,9 @@ packed_rrset_encode(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 					return RETVAL_TRUNC;
 				sldns_buffer_write(pkt, &owner_ptr, 2);
 			} else {
-				if((r=compress_any_dname(key->rk.dname, 
-					pkt, owner_labs, region, tree))
-					!= RETVAL_OK)
+				if((r=compress_any_dname(key->rk.dname,
+					pkt, owner_labs, region, tree,
+					compress_count)) != RETVAL_OK)
 					return r;
 				if(sldns_buffer_remaining(pkt) < 
 					4+4+data->rr_len[i])
@@ -520,14 +652,74 @@ packed_rrset_encode(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 			}
 			sldns_buffer_write_u16(pkt, LDNS_RR_TYPE_RRSIG);
 			sldns_buffer_write(pkt, &key->rk.rrset_class, 2);
-			if(data->rr_ttl[i] < adjust)
+			if(key->rk.flags & PACKED_RRSET_UPSTREAM_0TTL) {
+				sldns_buffer_write_u32(pkt, 0);
+			} else if(adjust == 0) {
+				sldns_buffer_write_u32(pkt, data->rr_ttl[i]);
+			} else if(TTL_IS_EXPIRED(data->rr_ttl[i], adjust)) {
 				sldns_buffer_write_u32(pkt,
-					SERVE_EXPIRED?SERVE_EXPIRED_REPLY_TTL:0);
-			else	sldns_buffer_write_u32(pkt, data->rr_ttl[i]-adjust);
-			/* rrsig rdata cannot be compressed, perform 100+ byte
-			 * memcopy. */
-			sldns_buffer_write(pkt, data->rr_data[i],
-				data->rr_len[i]);
+					EXPIRED_REPLY_TTL_CALC(
+					    data->rr_ttl[i], data->ttl_add));
+			} else {
+				sldns_buffer_write_u32(pkt,
+					data->rr_ttl[i] - adjust);
+			}
+			/* rrsig rdata cannot be compressed, perform 100+ byte memcopy. */
+
+			// Length in bytes (minus the 2 bytes for length)
+			// Type Covers
+			uint8_t dnssec_algorithm = data->rr_data[i][4];
+			if(mtl_rrsig_is_complete(data->rr_data[i], data->rr_len[i])) {	
+				uint16_t hash_size = val_algo_get_hash_size(dnssec_algorithm);
+				size_t rrset_len_offset = sldns_buffer_position(pkt);
+				size_t rrset_len = 0;
+				
+				// Write the RRSIG information 
+				sldns_buffer buf;
+				struct domain_name *signer_name = NULL;
+				sldns_buffer_init_frm_data(&buf, &data->rr_data[i][2], data->rr_len[i] - 2);
+				signer_name = pqalgo_get_rrsig_signers_name(&buf);
+
+				uint8_t* dname = &data->rr_data[i][20];
+				size_t max_name_len = data->rr_len[i] - 20;
+				size_t dname_length = dname_valid(dname, max_name_len);
+				sldns_buffer_write(pkt, data->rr_data[i], 20 + dname_length);
+				rrset_len += 20 + dname_length;
+
+				// Write the condensed signature
+				uint8_t* mtl_sig_offset = &data->rr_data[i][20+dname_length]; 
+				size_t mtl_sig_length = data->rr_len[i] - 20 - dname_length;
+				size_t condensed_sig_length = val_algo_mtl_sig_buffer_condensed_sig_len(mtl_sig_offset, mtl_sig_length, hash_size);
+				sldns_buffer_write(pkt, mtl_sig_offset, condensed_sig_length);
+				rrset_len += condensed_sig_length;
+
+				// Write the ladder if needed
+				// Condensed signature leaf index is 8 octets located at 2 + 32 + 16 octets.
+				MTL_INDEX leaf_index = sldns_read_uint64(&mtl_sig_offset[50]);
+				SERIESID sid;
+				sid.length = hash_size * 2;
+				memcpy(sid.id, &mtl_sig_offset[2], sid.length);
+
+				if(mtl_add_signed_ladder(lcache, &sid, leaf_index, signer_name, hash_size, &tags, &ladder)) {
+					if(ladder != NULL) {
+						/* the check above cover rr_len only, the ladder is extra */
+						if (sldns_buffer_remaining(pkt) < mtllib_buffer_in_use(ladder)) {
+							mtllib_buffer_free(ladder);
+							free(signer_name);
+							return RETVAL_TRUNC;
+						}
+						sldns_buffer_write(pkt, mtllib_buffer_data_ptr(ladder), mtllib_buffer_in_use(ladder));	
+						rrset_len += mtllib_buffer_in_use(ladder);
+						mtllib_buffer_free(ladder);
+						ladder = NULL;
+					}
+				}
+				free(signer_name);
+				// Update the length of the RRSet based on what was provided
+				sldns_buffer_write_u16_at(pkt, rrset_len_offset, rrset_len - 2);	
+			} else {
+				sldns_buffer_write(pkt, data->rr_data[i],data->rr_len[i]);
+			}
 		}
 	}
 	/* change rrnum only after we are sure it fits */
@@ -544,7 +736,8 @@ static int
 insert_section(struct reply_info* rep, size_t num_rrsets, uint16_t* num_rrs,
 	sldns_buffer* pkt, size_t rrsets_before, time_t timenow, 
 	struct regional* region, struct compress_tree_node** tree,
-	sldns_pkt_section s, uint16_t qtype, int dnssec, size_t rr_offset)
+	sldns_pkt_section s, uint16_t qtype, int dnssec, size_t rr_offset,
+	size_t* compress_count, sigtags* tags, struct ladder_cache* lcache)
 {
 	int r;
 	size_t i, setstart;
@@ -560,7 +753,7 @@ insert_section(struct reply_info* rep, size_t num_rrsets, uint16_t* num_rrs,
 			setstart = sldns_buffer_position(pkt);
 			if((r=packed_rrset_encode(rep->rrsets[rrsets_before+i], 
 				pkt, num_rrs, timenow, region, 1, 1, tree,
-				s, qtype, dnssec, rr_offset))
+				s, qtype, dnssec, rr_offset, compress_count, tags, lcache))
 				!= RETVAL_OK) {
 				/* Bad, but if due to size must set TC bit */
 				/* trim off the rrset neatly. */
@@ -573,7 +766,7 @@ insert_section(struct reply_info* rep, size_t num_rrsets, uint16_t* num_rrs,
 			setstart = sldns_buffer_position(pkt);
 			if((r=packed_rrset_encode(rep->rrsets[rrsets_before+i], 
 				pkt, num_rrs, timenow, region, 1, 0, tree,
-				s, qtype, dnssec, rr_offset))
+				s, qtype, dnssec, rr_offset, compress_count, tags, lcache))
 				!= RETVAL_OK) {
 				sldns_buffer_set_position(pkt, setstart);
 				return r;
@@ -584,7 +777,7 @@ insert_section(struct reply_info* rep, size_t num_rrsets, uint16_t* num_rrs,
 			setstart = sldns_buffer_position(pkt);
 			if((r=packed_rrset_encode(rep->rrsets[rrsets_before+i], 
 				pkt, num_rrs, timenow, region, 0, 1, tree,
-				s, qtype, dnssec, rr_offset))
+				s, qtype, dnssec, rr_offset, compress_count, tags, lcache))
 				!= RETVAL_OK) {
 				sldns_buffer_set_position(pkt, setstart);
 				return r;
@@ -604,7 +797,7 @@ insert_query(struct query_info* qinfo, struct compress_tree_node** tree,
 	size_t qname_len = qinfo->local_alias ?
 		qinfo->local_alias->rrset->rk.dname_len : qinfo->qname_len;
 	if(sldns_buffer_remaining(buffer) < 
-		qinfo->qname_len+sizeof(uint16_t)*2)
+		qname_len+sizeof(uint16_t)*2)
 		return RETVAL_TRUNC; /* buffer too small */
 	/* the query is the first name inserted into the tree */
 	if(!compress_tree_store(qname, dname_count_labels(qname),
@@ -668,21 +861,82 @@ negative_answer(struct reply_info* rep) {
 	return 1;
 }
 
+/* Initialize a sigtag structure to be empty */
+static void initialize_sigtags_empty(sigtags* tags) {
+size_t i = 0;
+	for (i = 0; i < 2*MAX_SIG_TAGS; i++) {
+		tags->records[i].sid_length = 0;
+	}
+}
+
+/* Copy sigtag field from edns_data into sigtags data structure
+ * return 0 on success, 1 on FORMERR
+ */
+static int initialize_sigtags_from_edns(struct edns_data* edns, sigtags* tags, size_t hash_size) {
+	size_t sigtag_size = (2 * hash_size) + MTL_INDEX_LEN;
+
+	initialize_sigtags_empty(tags);
+
+	// Find the SigTag option
+	struct edns_option* opt = NULL;
+	if (edns == NULL) { // No edns -> no sigtags to add
+		return 0;
+	}
+	for (opt = edns->opt_list_in; opt != NULL; opt = opt->next) {
+		if (opt->opt_code == LDNS_EDNS_MTL_SIGTAG) {
+			break;
+		}
+	}
+	if (opt == NULL) { // No sigtag field in edns
+		return 0;
+	}
+	// Check sigtag field is well-formed
+	if ((opt->opt_len % sigtag_size != 0) || (opt->opt_len > MAX_SIG_TAGS * sigtag_size)) {
+		return 1;
+	}
+
+	// Add SigTag tags (if any) to the tags list
+	size_t i;
+	for (i = 0; (i * sigtag_size) < opt->opt_len; i++) {
+		tags->records[i].sid_length = 2 * hash_size;
+		memcpy(tags->records[i].sid, opt->opt_data + (i * sigtag_size), 2 * hash_size);
+		bytes_to_mtl_index(opt->opt_data + (i * sigtag_size) + (2 * hash_size), &(tags->records[i].max_ladder_index));
+		tags->records[i].signer.length = 0; // empty signer field -> match any signer in the cache
+	}
+
+	return 0;
+}
+
 int
 reply_info_encode(struct query_info* qinfo, struct reply_info* rep,
 	uint16_t id, uint16_t flags, sldns_buffer* buffer, time_t timenow,
-	struct regional* region, uint16_t udpsize, int dnssec, int minimise)
+	struct regional* region, uint16_t udpsize, struct edns_data* edns, 
+	int dnssec, int minimise, int use_sigtags, struct ladder_cache* lcache)
 {
 	uint16_t ancount=0, nscount=0, arcount=0;
 	struct compress_tree_node* tree = 0;
 	int r;
 	size_t rr_offset;
+	size_t compress_count=0;
+	sigtags tags;
 
 	sldns_buffer_clear(buffer);
 	if(udpsize < sldns_buffer_limit(buffer))
 		sldns_buffer_set_limit(buffer, udpsize);
 	if(sldns_buffer_remaining(buffer) < LDNS_HEADER_SIZE)
 		return 0;
+
+	if (!use_sigtags) { // Just deduplicate
+		initialize_sigtags_empty(&tags);
+	}
+	else if (initialize_sigtags_from_edns(edns, &tags, SIGTAG_HASH_LEN) != 0) { // for malformed sigtags, send an empty FORMERR message
+		FLAGS_SET_RCODE(flags, LDNS_RCODE_FORMERR);
+		sldns_buffer_write(buffer, &id, sizeof(uint16_t));
+		sldns_buffer_write_u16(buffer, flags);
+		sldns_buffer_write(buffer, "\000\000\000\000\000\000\000\000", 8);
+		sldns_buffer_flip(buffer);
+		return 1;
+	}
 
 	sldns_buffer_write(buffer, &id, sizeof(uint16_t));
 	sldns_buffer_write_u16(buffer, flags);
@@ -723,7 +977,7 @@ reply_info_encode(struct query_info* qinfo, struct reply_info* rep,
 		arep.rrsets = &qinfo->local_alias->rrset;
 		if((r=insert_section(&arep, 1, &ancount, buffer, 0,
 			timezero, region, &tree, LDNS_SECTION_ANSWER,
-			qinfo->qtype, dnssec, rr_offset)) != RETVAL_OK) {
+			qinfo->qtype, dnssec, rr_offset, &compress_count, &tags, lcache)) != RETVAL_OK) {
 			if(r == RETVAL_TRUNC) {
 				/* create truncated message */
 				sldns_buffer_write_u16_at(buffer, 6, ancount);
@@ -738,7 +992,7 @@ reply_info_encode(struct query_info* qinfo, struct reply_info* rep,
 	/* insert answer section */
 	if((r=insert_section(rep, rep->an_numrrsets, &ancount, buffer,
 		0, timenow, region, &tree, LDNS_SECTION_ANSWER, qinfo->qtype,
-		dnssec, rr_offset)) != RETVAL_OK) {
+		dnssec, rr_offset, &compress_count, &tags, lcache)) != RETVAL_OK) {
 		if(r == RETVAL_TRUNC) {
 			/* create truncated message */
 			sldns_buffer_write_u16_at(buffer, 6, ancount);
@@ -756,7 +1010,7 @@ reply_info_encode(struct query_info* qinfo, struct reply_info* rep,
 		if((r=insert_section(rep, rep->ns_numrrsets, &nscount, buffer,
 			rep->an_numrrsets, timenow, region, &tree,
 			LDNS_SECTION_AUTHORITY, qinfo->qtype,
-			dnssec, rr_offset)) != RETVAL_OK) {
+			dnssec, rr_offset, &compress_count, &tags, lcache)) != RETVAL_OK) {
 			if(r == RETVAL_TRUNC) {
 				/* create truncated message */
 				sldns_buffer_write_u16_at(buffer, 8, nscount);
@@ -773,7 +1027,7 @@ reply_info_encode(struct query_info* qinfo, struct reply_info* rep,
 			if((r=insert_section(rep, rep->ar_numrrsets, &arcount, buffer,
 				rep->an_numrrsets + rep->ns_numrrsets, timenow, region,
 				&tree, LDNS_SECTION_ADDITIONAL, qinfo->qtype,
-				dnssec, rr_offset)) != RETVAL_OK) {
+				dnssec, rr_offset, &compress_count, &tags, lcache)) != RETVAL_OK) {
 				if(r == RETVAL_TRUNC) {
 					/* no need to set TC bit, this is the additional */
 					sldns_buffer_write_u16_at(buffer, 10, arcount);
@@ -789,7 +1043,7 @@ reply_info_encode(struct query_info* qinfo, struct reply_info* rep,
 	return 1;
 }
 
-uint16_t
+size_t
 calc_edns_field_size(struct edns_data* edns)
 {
 	size_t rdatalen = 0;
@@ -825,7 +1079,7 @@ calc_edns_option_size(struct edns_data* edns, uint16_t code)
 }
 
 uint16_t
-calc_ede_option_size(struct edns_data* edns, uint16_t* txt_size)
+calc_ede_option_size(struct edns_data* edns, size_t* txt_size)
 {
 	size_t rdatalen = 0;
 	struct edns_option* opt;
@@ -927,6 +1181,10 @@ attach_edns_record_max_msg_sz(sldns_buffer* pkt, struct edns_data* edns,
 			padding_option = opt;
 			continue;
 		}
+		if(sldns_buffer_position(pkt) + opt->opt_len + 4 > max_msg_sz)
+			break; /* no space for it */
+		if(!sldns_buffer_available(pkt, 4 + opt->opt_len))
+			break;
 		sldns_buffer_write_u16(pkt, opt->opt_code);
 		sldns_buffer_write_u16(pkt, opt->opt_len);
 		if(opt->opt_len != 0)
@@ -937,12 +1195,18 @@ attach_edns_record_max_msg_sz(sldns_buffer* pkt, struct edns_data* edns,
 			padding_option = opt;
 			continue;
 		}
+		if(sldns_buffer_position(pkt) + opt->opt_len + 4 > max_msg_sz)
+			break; /* no space for it */
+		if(!sldns_buffer_available(pkt, 4 + opt->opt_len))
+			break;
 		sldns_buffer_write_u16(pkt, opt->opt_code);
 		sldns_buffer_write_u16(pkt, opt->opt_len);
 		if(opt->opt_len != 0)
 			sldns_buffer_write(pkt, opt->opt_data, opt->opt_len);
 	}
-	if (padding_option && edns->padding_block_size ) {
+	if (padding_option && edns->padding_block_size &&
+		sldns_buffer_position(pkt)+4 <= max_msg_sz &&
+		sldns_buffer_available(pkt, 4) /* if there is space for it */) {
 		size_t pad_pos = sldns_buffer_position(pkt);
 		size_t msg_sz = ((pad_pos + 3) / edns->padding_block_size + 1)
 		                               * edns->padding_block_size;
@@ -978,15 +1242,15 @@ attach_edns_record(sldns_buffer* pkt, struct edns_data* edns)
 	attach_edns_record_max_msg_sz(pkt, edns, edns->udp_size);
 }
 
-int 
-reply_info_answer_encode(struct query_info* qinf, struct reply_info* rep, 
+int
+reply_info_answer_encode(struct query_info* qinf, struct reply_info* rep,
 	uint16_t id, uint16_t qflags, sldns_buffer* pkt, time_t timenow,
-	int cached, struct regional* region, uint16_t udpsize, 
-	struct edns_data* edns, int dnssec, int secure)
+	int cached, struct regional* region, uint16_t udpsize,
+	struct edns_data* edns, int dnssec, int secure, int use_sigtags, struct ladder_cache* lcache)
 {
 	uint16_t flags;
 	unsigned int attach_edns = 0;
-	uint16_t edns_field_size, ede_size, ede_txt_size;
+	size_t edns_field_size, ede_size, ede_txt_size;
 
 	if(!cached || rep->authoritative) {
 		/* original flags, copy RD and CD bits from query. */
@@ -1006,19 +1270,26 @@ reply_info_answer_encode(struct query_info* qinf, struct reply_info* rep,
 		flags |= BIT_AA;
 		flags &= ~BIT_AD;
 	}
-	log_assert(flags & BIT_QR); /* QR bit must be on in our replies */
+	log_assert((flags & BIT_QR)); /* QR bit must be on in our replies */
 	if(udpsize < LDNS_HEADER_SIZE)
 		return 0;
+
+	/* Signal SigTag support even if there are no matching tags in the query  */
+	if (use_sigtags && edns != NULL && edns_opt_list_find(edns->opt_list_in, LDNS_EDNS_MTL_SIGTAG)) {
+		edns_opt_list_append(&edns->opt_list_out, LDNS_EDNS_MTL_SIGTAG, 0, NULL, region);
+	}
+
+
 	/* currently edns does not change during calculations;
 	 * calculate sizes once here */
 	edns_field_size = calc_edns_field_size(edns);
 	ede_size = calc_ede_option_size(edns, &ede_txt_size);
-	if(sldns_buffer_capacity(pkt) < udpsize)
+	if(sldns_buffer_capacity(pkt) < (size_t)udpsize)
 		udpsize = sldns_buffer_capacity(pkt);
 	if(!edns || !edns->edns_present) {
 		attach_edns = 0;
 	/* EDEs are optional, try to fit anything else before them */
-	} else if(udpsize < LDNS_HEADER_SIZE + edns_field_size - ede_size) {
+	} else if((size_t)udpsize < (size_t)LDNS_HEADER_SIZE + edns_field_size - ede_size) {
 		/* packet too small to contain edns, omit it. */
 		attach_edns = 0;
 	} else {
@@ -1027,18 +1298,18 @@ reply_info_answer_encode(struct query_info* qinf, struct reply_info* rep,
 	}
 
 	if(!reply_info_encode(qinf, rep, id, flags, pkt, timenow, region,
-		udpsize - attach_edns, dnssec, MINIMAL_RESPONSES)) {
+		udpsize - attach_edns, edns, dnssec, MINIMAL_RESPONSES, use_sigtags, lcache)) {
 		log_err("reply encode: out of memory");
 		return 0;
 	}
 	if(attach_edns) {
-		if(udpsize >= sldns_buffer_limit(pkt) + edns_field_size)
+		if((size_t)udpsize >= sldns_buffer_limit(pkt) + edns_field_size)
 			attach_edns_record_max_msg_sz(pkt, edns, udpsize);
-		else if(udpsize >= sldns_buffer_limit(pkt) + edns_field_size - ede_txt_size) {
+		else if((size_t)udpsize >= sldns_buffer_limit(pkt) + edns_field_size - ede_txt_size) {
 			ede_trim_text(&edns->opt_list_inplace_cb_out);
 			ede_trim_text(&edns->opt_list_out);
 			attach_edns_record_max_msg_sz(pkt, edns, udpsize);
-		} else if(udpsize >= sldns_buffer_limit(pkt) + edns_field_size - ede_size) {
+		} else if((size_t)udpsize >= sldns_buffer_limit(pkt) + edns_field_size - ede_size) {
 			edns_opt_list_remove(&edns->opt_list_inplace_cb_out, LDNS_EDNS_EDE);
 			edns_opt_list_remove(&edns->opt_list_out, LDNS_EDNS_EDE);
 			attach_edns_record_max_msg_sz(pkt, edns, udpsize);
@@ -1088,9 +1359,11 @@ extended_error_encode(sldns_buffer* buf, uint16_t rcode,
 	sldns_buffer_write(buf, &flags, sizeof(uint16_t));
 	sldns_buffer_write(buf, &flags, sizeof(uint16_t));
 	if(qinfo) {
-		const uint8_t* qname = qinfo->local_alias ?
+		const uint8_t* qname =
+			(qinfo->local_alias && qinfo->local_alias->rrset) ?
 			qinfo->local_alias->rrset->rk.dname : qinfo->qname;
-		size_t qname_len = qinfo->local_alias ?
+		size_t qname_len =
+			(qinfo->local_alias && qinfo->local_alias->rrset) ?
 			qinfo->local_alias->rrset->rk.dname_len :
 			qinfo->qname_len;
 		if(sldns_buffer_current(buf) == qname)
@@ -1100,22 +1373,30 @@ extended_error_encode(sldns_buffer* buf, uint16_t rcode,
 		sldns_buffer_write_u16(buf, qinfo->qclass);
 	}
 	sldns_buffer_flip(buf);
-	if(edns) {
+	if(edns && edns->edns_present) {
+		size_t edns_field_size, ede_size, ede_txt_size;
 		struct edns_data es = *edns;
 		es.edns_version = EDNS_ADVERTISED_VERSION;
 		es.udp_size = EDNS_ADVERTISED_SIZE;
 		es.ext_rcode = (uint8_t)(rcode >> 4);
 		es.bits &= EDNS_DO;
-		if(sldns_buffer_limit(buf) + calc_edns_field_size(&es) >
-			edns->udp_size) {
+		/* EDEs are optional. If space is a concern try in order:
+		 * - removing any EXTRA-TEXT fields from explicit EDEs, or
+		 * - removing all EDEs,
+		 * to see if EDNS can fit. */
+		edns_field_size = calc_edns_field_size(&es);
+		ede_size = calc_ede_option_size(&es, &ede_txt_size);
+		if((size_t)edns->udp_size >= sldns_buffer_limit(buf) + edns_field_size)
+			attach_edns_record_max_msg_sz(buf, &es, edns->udp_size);
+		else if((size_t)edns->udp_size >= sldns_buffer_limit(buf) + edns_field_size - ede_txt_size) {
+			ede_trim_text(&es.opt_list_inplace_cb_out);
+			ede_trim_text(&es.opt_list_out);
+			attach_edns_record_max_msg_sz(buf, &es, edns->udp_size);
+		} else if((size_t)edns->udp_size >= sldns_buffer_limit(buf) + edns_field_size - ede_size) {
 			edns_opt_list_remove(&es.opt_list_inplace_cb_out, LDNS_EDNS_EDE);
 			edns_opt_list_remove(&es.opt_list_out, LDNS_EDNS_EDE);
-			if(sldns_buffer_limit(buf) + calc_edns_field_size(&es) >
-				edns->udp_size) {
-				return;
-			}
+			attach_edns_record_max_msg_sz(buf, &es, edns->udp_size);
 		}
-		attach_edns_record(buf, &es);
 	}
 }
 

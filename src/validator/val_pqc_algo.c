@@ -1,18 +1,17 @@
 #include "val_pqc_algo.h"
 #include <string.h>
-
+#include <openssl/obj_mac.h>
+#include <mtllib/mtl_util.h>
 
 PQC_DNSSEC_ALGOS unbound_pqc_val_algos[] = {
-    {"ML-DSA-44",                         18, ALGO_LIBOQS, ENABLED, 1312, 16, "ML-DSA-44"},
-    {"ML-DSA-65",                        100, ALGO_LIBOQS, ENABLED, 1952, 24, "ML-DSA-65"},
-    {"ML-DSA-87",                        101, ALGO_LIBOQS, ENABLED, 2592, 32, "ML-DSA-87"},
-    {"SLH-DSA-SHA2-128s",                102, ALGO_LIBOQS, ENABLED,  128, 16, "SLH_DSA_PURE_SHA2_128S"},
-    {"SLH-DSA-SHAKE-128s",               103, ALGO_LIBOQS, ENABLED,  128, 16, "SLH_DSA_PURE_SHAKE_128S"},
-    {"ML-DSA-44-MTL-SHAKE-128",          118, ALGO_MTLLIB, ENABLED, 1312, 16, "ML-DSA-44-MTL-SHAKE-128"},
-    {"ML-DSA-65-MTL-SHAKE-192",          110, ALGO_MTLLIB, ENABLED, 1952, 24, "ML-DSA-65-MTL-SHAKE-192"},
-    {"ML-DSA-87-MTL-SHAKE-256",          111, ALGO_MTLLIB, ENABLED, 2592, 32, "ML-DSA-87-MTL-SHAKE-256"},
-    {"SLH-DSA-SHA2-128s-MTL-SHA2-128",   112, ALGO_MTLLIB, ENABLED,  128, 16, "SLH-DSA-SHA2-128s-MTL-SHA2-128"},
-    {"SLH-DSA-SHAKE-128s-MTL-SHAKE-128", 113, ALGO_MTLLIB, ENABLED,  128, 16, "SLH-DSA-SHAKE-128s-MTL-SHAKE-128"},
+    {"ML-DSA-44",                         18, ALGO_OPENSSL, ENABLED, 1312, 16, LN_ML_DSA_44},
+    {"ML-DSA-65",                        100, ALGO_OPENSSL, ENABLED, 1952, 24, LN_ML_DSA_65},
+    {"ML-DSA-87",                        101, ALGO_OPENSSL, ENABLED, 2592, 32, LN_ML_DSA_87},
+    {"SLH-DSA-SHAKE-128s",               103, ALGO_OPENSSL, ENABLED,  128, 16, LN_SLH_DSA_SHAKE_128s},
+    {"MTL-ML-DSA-44",          19,  ALGO_MTLLIB, ENABLED, 1312, 16, "MTL-ML-DSA-44"},
+    {"MTL-ML-DSA-65",          110, ALGO_MTLLIB, ENABLED, 1952, 16, "MTL-ML-DSA-65"},
+    {"MTL-ML-DSA-87",          111, ALGO_MTLLIB, ENABLED, 2592, 16, "MTL-ML-DSA-87"},
+    {"MTL-SLH-DSA-SHAKE-128s", 113, ALGO_MTLLIB, ENABLED,  128, 16, "MTL-SLH-DSA-SHAKE-128s"},
     {NULL, 0, ALGO_NONE, DISABLED, 0, 0, NULL}};
 
 /**
@@ -84,31 +83,6 @@ int val_algo_is_mtl(uint8_t algo)
     return 0;
 }
 
-
-
-/**
- * Get the PQC Algorithm String for LibOQS by ID
- * @param algo Algorithm ID
- * @return NULL if not valid, String if valid
- */
-char* val_algo_get_oqs_str(uint8_t algo)
-{
-    size_t algo_idx = 0;
-
-    // Find the appropriate algorithm
-    while (unbound_pqc_val_algos[algo_idx].name != NULL)
-    {
-        if ((unbound_pqc_val_algos[algo_idx].number == algo) && 
-            (unbound_pqc_val_algos[algo_idx].enabled == ENABLED) &&
-            (unbound_pqc_val_algos[algo_idx].library == ALGO_LIBOQS))
-        {
-            return unbound_pqc_val_algos[algo_idx].algo_id_str;
-        }
-        algo_idx++;
-    }
-    return 0;
-}
-
 /**
  * Get the PQC Algorithm hash length value
  * @param algo Algorithm ID
@@ -139,4 +113,42 @@ size_t val_algo_get_condensed_offset(uint8_t algo)
         return (2 * hash_size) + 2 + hash_size + (MTL_INDEX_LEN * 3);
     }
     return 0;
+}
+
+
+
+/**
+ * MTL Library get the length of the condensed signature from a signature buffer
+ * @param buffer     pointer to the signed ladder bytes
+ * @param buffer_len length of the signed ladder in bytes
+ * @param hash_size  size of the hash for the specific algorithm
+ * @return length in bytes of the condensed signature
+ */
+size_t val_algo_mtl_sig_buffer_condensed_sig_len(uint8_t *buffer, size_t buffer_len,
+                                        uint16_t hash_size) {
+    size_t buffer_offset = 2 + (2 * hash_size) + hash_size + (MTL_INDEX_LEN * 3);
+    uint16_t sib_hash_count = 0;
+
+    if((buffer == NULL)||(buffer_len < buffer_offset + 2)) {
+        return 0;
+    }
+
+    /* The condensed signature is the following length
+     * Flags: 2 bytes
+     * SID: 2 * hash_size bytes
+     * Randomizer: hash_size bytes
+     * Leaf Index: MTL_ID bytes
+     * Rung Left Index: MTL_ID bytes
+     * Rung Right Index: MTL_ID bytes
+     Sibling count: 2 bytes
+     Siblings: sibling count * hash_size
+     */
+    // buffer_offset
+    
+     // Sibiling Hash Count: 2 bytes
+    buffer_offset += (uint16_t)bytes_to_uint16(&buffer[buffer_offset], &sib_hash_count);
+     // Sibiling Hash Values: count * hash_size bytes
+    buffer_offset += (sib_hash_count * hash_size);
+
+    return buffer_offset;
 }
