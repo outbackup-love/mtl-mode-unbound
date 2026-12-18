@@ -68,7 +68,6 @@
 #include <mtllib/mtl.h>
 #include <mtllib/mtllib_buffer.h>
 #include <mtllib/mtllib.h>
-#include <oqs/sig.h>
 
 #define MTL_MODE_EDNS_METHOD 1
 
@@ -76,6 +75,9 @@
 #define MAX_VALIDATE_AT_ONCE 8
 /** Max number of validation suspends allowed, error out otherwise. */
 #define MAX_VALIDATION_SUSPENDS 16
+/** Max answer RRsets for qtype ANY that are validated. The lists is
+ * shortened to fit this limit. */
+#define MAX_RRSETS_ANY_VALIDATED 24
 
 /* forward decl for cache response and normal super inform calls of a DS */
 static void process_ds_response(struct module_qstate* qstate, 
@@ -84,7 +86,7 @@ static void process_ds_response(struct module_qstate* qstate,
 	struct module_qstate* sub_qstate);
 
 
-/* Updates the suplied EDE (RFC8914) code selectively so we don't lose
+/* Updates the supplied EDE (RFC8914) code selectively so we don't lose
  * a more specific code */
 static void
 update_reason_bogus(struct reply_info* rep, sldns_ede_code reason_bogus)
@@ -99,41 +101,89 @@ update_reason_bogus(struct reply_info* rep, sldns_ede_code reason_bogus)
 
 /** fill up nsec3 key iterations config entry */
 static int
-fill_nsec3_iter(struct val_env* ve, char* s, int c)
+fill_nsec3_iter(size_t** keysize, size_t** maxiter, char* s, int c)
 {
 	char* e;
 	int i;
-	free(ve->nsec3_keysize);
-	free(ve->nsec3_maxiter);
-	ve->nsec3_keysize = (size_t*)calloc(sizeof(size_t), (size_t)c);
-	ve->nsec3_maxiter = (size_t*)calloc(sizeof(size_t), (size_t)c);
-	if(!ve->nsec3_keysize || !ve->nsec3_maxiter) {
+	*keysize = (size_t*)calloc((size_t)c, sizeof(size_t));
+	*maxiter = (size_t*)calloc((size_t)c, sizeof(size_t));
+	if(!*keysize || !*maxiter) {
+		free(*keysize);
+		*keysize = NULL;
+		free(*maxiter);
+		*maxiter = NULL;
 		log_err("out of memory");
 		return 0;
 	}
 	for(i=0; i<c; i++) {
-		ve->nsec3_keysize[i] = (size_t)strtol(s, &e, 10);
+		(*keysize)[i] = (size_t)strtol(s, &e, 10);
 		if(s == e) {
 			log_err("cannot parse: %s", s);
+			free(*keysize);
+			*keysize = NULL;
+			free(*maxiter);
+			*maxiter = NULL;
 			return 0;
 		}
 		s = e;
-		ve->nsec3_maxiter[i] = (size_t)strtol(s, &e, 10);
+		(*maxiter)[i] = (size_t)strtol(s, &e, 10);
 		if(s == e) {
 			log_err("cannot parse: %s", s);
+			free(*keysize);
+			*keysize = NULL;
+			free(*maxiter);
+			*maxiter = NULL;
 			return 0;
 		}
 		s = e;
-		if(i>0 && ve->nsec3_keysize[i-1] >= ve->nsec3_keysize[i]) {
+		if(i>0 && (*keysize)[i-1] >= (*keysize)[i]) {
 			log_err("nsec3 key iterations not ascending: %d %d",
-				(int)ve->nsec3_keysize[i-1], 
-				(int)ve->nsec3_keysize[i]);
+				(int)(*keysize)[i-1], (int)(*keysize)[i]);
+			free(*keysize);
+			*keysize = NULL;
+			free(*maxiter);
+			*maxiter = NULL;
 			return 0;
 		}
 		verbose(VERB_ALGO, "validator nsec3cfg keysz %d mxiter %d",
-			(int)ve->nsec3_keysize[i], (int)ve->nsec3_maxiter[i]);
+			(int)(*keysize)[i], (int)(*maxiter)[i]);
 	}
 	return 1;
+}
+
+int
+val_env_parse_key_iter(char* val_nsec3_key_iterations, size_t** keysize,
+	size_t** maxiter, int* keyiter_count)
+{
+	int c;
+	c = cfg_count_numbers(val_nsec3_key_iterations);
+	if(c < 1 || (c&1)) {
+		log_err("validator: unparsable or odd nsec3 key "
+			"iterations: %s", val_nsec3_key_iterations);
+		return 0;
+	}
+	*keyiter_count = c/2;
+	if(!fill_nsec3_iter(keysize, maxiter, val_nsec3_key_iterations, c/2)) {
+		log_err("validator: cannot apply nsec3 key iterations");
+		return 0;
+	}
+	return 1;
+}
+
+void
+val_env_apply_cfg(struct val_env* val_env, struct config_file* cfg,
+	size_t* keysize, size_t* maxiter, int keyiter_count)
+{
+	free(val_env->nsec3_keysize);
+	free(val_env->nsec3_maxiter);
+	val_env->nsec3_keysize = keysize;
+	val_env->nsec3_maxiter = maxiter;
+	val_env->nsec3_keyiter_count = keyiter_count;
+	val_env->bogus_ttl = (uint32_t)cfg->bogus_ttl;
+	val_env->date_override = cfg->val_date_override;
+	val_env->skew_min = cfg->val_sig_skew_min;
+	val_env->skew_max = cfg->val_sig_skew_max;
+	val_env->max_restart = cfg->val_max_restart;
 }
 
 /** apply config settings to validator */
@@ -141,8 +191,8 @@ static int
 val_apply_cfg(struct module_env* env, struct val_env* val_env, 
 	struct config_file* cfg)
 {
-	int c;
-	val_env->bogus_ttl = (uint32_t)cfg->bogus_ttl;
+	size_t* keysize=NULL, *maxiter=NULL;
+	int keyiter_count = 0;
 	if(!env->anchors)
 		env->anchors = anchors_create();
 	if(!env->anchors) {
@@ -162,21 +212,11 @@ val_apply_cfg(struct module_env* env, struct val_env* val_env,
 		log_err("validator: error in trustanchors config");
 		return 0;
 	}
-	val_env->date_override = cfg->val_date_override;
-	val_env->skew_min = cfg->val_sig_skew_min;
-	val_env->skew_max = cfg->val_sig_skew_max;
-	val_env->max_restart = cfg->val_max_restart;
-	c = cfg_count_numbers(cfg->val_nsec3_key_iterations);
-	if(c < 1 || (c&1)) {
-		log_err("validator: unparsable or odd nsec3 key "
-			"iterations: %s", cfg->val_nsec3_key_iterations);
+	if(!val_env_parse_key_iter(cfg->val_nsec3_key_iterations,
+		&keysize, &maxiter, &keyiter_count)) {
 		return 0;
 	}
-	val_env->nsec3_keyiter_count = c/2;
-	if(!fill_nsec3_iter(val_env, cfg->val_nsec3_key_iterations, c/2)) {
-		log_err("validator: cannot apply nsec3 key iterations");
-		return 0;
-	}
+	val_env_apply_cfg(val_env, cfg, keysize, maxiter, keyiter_count);
 	if (env->neg_cache)
 		val_env->neg_cache = env->neg_cache;
 	if(!val_env->neg_cache)
@@ -218,7 +258,7 @@ val_init(struct module_env* env, int id)
 		struct trust_anchor* anchor = anchors_find_any_noninsecure(
 			env->anchors);
 		if(anchor) {
-			char b[LDNS_MAX_DOMAINLEN+2];
+			char b[LDNS_MAX_DOMAINLEN];
 			dname_str(anchor->name, b);
 			log_warn("validator: disable-edns-do is enabled, but there is a trust anchor for '%s'. Since DNSSEC could not work, the disable-edns-do setting is turned off. Continuing without it.", b);
 			lock_basic_unlock(&anchor->lock);
@@ -316,13 +356,17 @@ static void
 val_restart(struct val_qstate* vq)
 {
 	struct comm_timer* temp_timer;
-	int restart_count;
+	int restart_count, num_validation_attempts, num_hash_attempts;
 	if(!vq) return;
 	temp_timer = vq->suspend_timer;
 	restart_count = vq->restart_count+1;
+	num_validation_attempts = vq->num_validation_attempts;
+	num_hash_attempts = vq->num_hash_attempts;
 	memset(vq, 0, sizeof(*vq));
 	vq->suspend_timer = temp_timer;
 	vq->restart_count = restart_count;
+	vq->num_validation_attempts = num_validation_attempts;
+	vq->num_hash_attempts = num_hash_attempts;
 	vq->state = VAL_INIT_STATE;
 }
 
@@ -368,7 +412,7 @@ needs_validation(struct module_qstate* qstate, int ret_rc,
 	 * For DNS64 bit_cd signals no dns64 processing, but we want to
 	 * provide validation there too */
 	/*
-	if(qstate->query_flags & BIT_CD) {
+	if((qstate->query_flags & BIT_CD)) {
 		verbose(VERB_ALGO, "not validating response due to CD bit");
 		return 0;
 	}
@@ -421,6 +465,24 @@ already_validated(struct dns_msg* ret_msg)
 	return 0;
 }
 
+/** If it is possible to restart the validation state */
+static int
+val_can_restart(struct module_qstate* qstate, struct val_qstate* vq,
+	struct val_env* ve)
+{
+	/* For validation failures that are limits exceeded on the amount
+	 * of work that the DNSSEC validator is willing to do, the restart
+	 * is not allowed. A restart would increase the amount of effort
+	 * spent even further. */
+	if(vq->restart_count < ve->max_restart &&
+		vq->num_validation_attempts <= qstate->env->cfg->val_validation_attempts &&
+		vq->num_hash_attempts <= qstate->env->cfg->val_hash_attempts &&
+		!vq->num_nsec_attempts_exceeded)
+		return 1;
+	(void)qstate;
+	return 0;
+}
+
 /**
  * Generate a request for DNS data.
  *
@@ -465,7 +527,7 @@ generate_request(struct module_qstate* qstate, int id, uint8_t* name,
 		struct mesh_state* sub = NULL;
 		fptr_ok(fptr_whitelist_modenv_add_sub(
 			qstate->env->add_sub));
-		if(!(*qstate->env->add_sub)(qstate, &ask, 
+		if(!(*qstate->env->add_sub)(qstate, &ask, NULL,
 			(uint16_t)(BIT_RD|flags), 0, valrec, newq, &sub)){
 			log_err("Could not generate request: out of memory");
 			return 0;
@@ -474,7 +536,7 @@ generate_request(struct module_qstate* qstate, int id, uint8_t* name,
 	else {
 		fptr_ok(fptr_whitelist_modenv_attach_sub(
 			qstate->env->attach_sub));
-		if(!(*qstate->env->attach_sub)(qstate, &ask, 
+		if(!(*qstate->env->attach_sub)(qstate, &ask, NULL,
 			(uint16_t)(BIT_RD|flags), 0, valrec, newq)){
 			log_err("Could not generate request: out of memory");
 			return 0;
@@ -486,6 +548,14 @@ generate_request(struct module_qstate* qstate, int id, uint8_t* name,
 		/* add our blacklist to the query blacklist */
 		sock_list_merge(&(*newq)->blacklist, (*newq)->region,
 			vq->chain_blacklist);
+		/* start its global quota counter where this one is. */
+		if(qstate->global_quota_reached >
+			(*newq)->global_quota_reached) {
+			(*newq)->global_quota_started =
+				qstate->global_quota_reached;
+			(*newq)->global_quota_reached =
+				qstate->global_quota_reached;
+		}
 	}
 	qstate->ext_state[id] = module_wait_subquery;
 	return 1;
@@ -575,262 +645,6 @@ sentinel_get_keytag(char* start, uint16_t* keytag) {
 	free(keytag_str);
 	return 1;
 }
-
-
-/* 
- * Generate the ladder update request
- * qstate:		query's (general) module state
- * vq:			query's validation module state
- * id:			module id
- * name:		qname to be requested
- * name_len:	size of name (as it is in wire format)
- * qclass:		qclass to be requested
- * type:		qtype to be requested
- * i:			index of the RRset's RRsig to be extended (aka vq->wait_full_sig)
- * 				Note: i / vq->vq_wait_full_sig is 1-indexed because
- *					it also pulls double duty as trigger for process_updated_ladder()
- *					(so that it still works if 0th RRset is extended)
-*/
-static int 
-request_updated_ladder(struct module_qstate *qstate, struct val_qstate *vq,
-                   int id, uint8_t* name, size_t name_len, uint16_t qclass,
-				   uint16_t type, size_t i)
-{
-    struct module_qstate *newq = NULL;
-
-    vq->wait_full_sig = i+1;
-	#ifdef MTL_MODE_SOA_METHOD
-		verbose(VERB_ALGO, "Generating full signature request through SOA");
-		if (!generate_request(qstate, id, name, name_len, LDNS_RR_TYPE_SOA,
-								qclass, 0, &newq, 0))
-		{
-			verbose(VERB_ALGO, "Error generating SOA full signature request");
-			return val_error(qstate, id);
-		}
-	#elif defined(MTL_MODE_EDNS_METHOD)
-		verbose(VERB_ALGO, "Generating full signature request through EDNS option, dns query qtype %d", type);
-		qstate->full_edns = 1;
-
-		if (!generate_request(qstate, id, name, name_len, type,
-								qclass, 0, &newq, 0))
-		{
-			verbose(VERB_ALGO, "Error generating EDNS full signature request");
-			return val_error(qstate, id);
-		}					
-	#else
-		// This is an error should not get here.
-		assert(0)
-	#endif
-    
-    return 0;
-}
-
-/* 
- * Process the ladder update request
-*/
-static int 
-process_updated_ladder(struct module_qstate *qstate, struct val_qstate *vq,
-                   int id, int rcode, struct dns_msg *msg, struct sock_list *origin,
-                   struct query_info *qinfo)
-{
-    struct ub_packed_rrset_key *full_rrsig = NULL; 
-    char name_str[256];
-    uint8_t *qname;
-    uint8_t *qname_ptr;
-    size_t qname_len;
-    size_t i;
-    size_t oset;
-    uint32_t offset;
-    uint32_t buff_offset;
-    uint32_t lsig_len;
-    size_t sig_size = 0;
-    RANDOMIZER* mtl_rand = NULL;
-    AUTHPATH *auth_path = NULL; 
-    uint8_t* new_rrset = NULL;	
-    #ifdef MTL_MODE_SOA_METHOD
-        RANDOMIZER* src_rand = NULL;
-        AUTHPATH *src_path = NULL;    
-        uint16_t new_sig_len = 0; 
-    #endif
-    struct packed_rrset_data* new_prd = NULL;
-
-    const uint16_t rdata_size_field = 2;
-    const uint16_t rrsig_size_field = 18;
-    const uint8_t  mtl_sig_type_field = 1;   
-
-    qname_len = qinfo->qname_len;
-    qname = malloc(1024);
-	qname_ptr = qname;
-    memcpy(qname, qinfo->qname, qname_len);
-
-    if ((rcode == LDNS_RCODE_NOERROR) && (msg != NULL)) {
-        // Get the full response by type and name 
-		#ifdef MTL_MODE_SOA_METHOD
-			//  Beacuse we are using the SOA not the EDNS option we need to find the name
-			// for the SOA which may be a parent
-			for(i=0; i<dname_count_labels(qname)-1; i++) {
-				dname_str(qname, &name_str[0]);
-
-				full_rrsig = reply_find_rrset_section_ns(msg->rep, qname,
-													qname_len, LDNS_RR_TYPE_SOA, qinfo->qclass);            
-				if(full_rrsig != NULL) {
-					break;
-				}
-				dname_remove_label(&qname, &qname_len);       
-			}      
-		#elif defined(MTL_MODE_EDNS_METHOD)
-			full_rrsig = reply_find_rrset(msg->rep, qname, qname_len, qinfo->qtype, qinfo->qclass); 				
-		#else
-			// This is an error should not get here.
-			assert(0);
-		#endif		
-    }
-
-    if (full_rrsig != NULL) {
-        val_find_rrset_signer(full_rrsig, &qname, &qname_len);
-        dname_str(qname, &name_str[0]);
-
-        // Copy the new RRSet to the validate request
-        // In the case of the SOA method just append the ladder to the existing condensed
-        //           signature and then re-validate the rrset
-        struct packed_rrset_data *prd = (struct packed_rrset_data*)full_rrsig->entry.data;
-        for(i=prd->count; i<prd->count + prd->rrsig_count; i++) {
-            uint8_t* dptr = prd->rr_data[i];  
-            size_t dptr_len = prd->rr_len[i];  
-
-            // Verify the algorithm is appropriate byte 4
-			uint8_t validation_type_check = 0;
-			if(pqalgo_is_mtl_mode_algorithm(dptr[4])) {
-				validation_type_check = 1;
-			}			
-            if(!validation_type_check) {
-                log_info("  ERROR - Invalid signature algorithm for extended validation type (%d)", dptr[4]);
-				return 1;
-            }
-
-            offset = rdata_size_field + rrsig_size_field + qname_len + mtl_sig_type_field;
-
-            // Find the condensed signature length
-			#ifdef PQC_ALGO_MTL_ENABLED
-				MTLLIB_BUFFER* buffer = NULL;
-				mtllib_buffer_initialize(&buffer, dptr_len - offset, (char*)&dptr[offset]);
-				size_t hash_size = pqalgo_get_mtl_sec_param(dptr[4]);
-				if(hash_size == 0) {
-					log_info("  ERROR - Invalid signature algorithm for extended validation type (%d)", dptr[4]);
-					return 1;
-				}
-				sig_size = mtllib_sig_buffer_condensed_sig_len(buffer, hash_size);
-				buff_offset = offset + sig_size;
-				lsig_len = dptr_len - buff_offset;
-
-				mtl_authpath_free(auth_path);
-				mtl_randomizer_free(mtl_rand);
-			#else
-                log_info("  ERROR - Invalid signature algorithm for extended validation type (%d)", dptr[4]);
-				return 1;
-			#endif
-
-            // The ladder location and length is known. 
-			// Now need to update the original response to include that signed ladder
-            struct ub_packed_rrset_key *src = vq->orig_msg->rep->rrsets[vq->wait_full_sig-1];
-            struct packed_rrset_data *sprd = (struct packed_rrset_data*) src->entry.data;
-            for(oset=sprd->count; oset<sprd->count + sprd->rrsig_count; oset++) {
-				
-				#ifdef MTL_MODE_SOA_METHOD
-	                // Get the current signature size
-	                uint8_t *curr_sig = sprd->rr_data[oset];
-	                size_t curr_len = sprd->rr_len[oset];    
-					// Find the condensed signature size length
-					uint8_t *sig_field = curr_sig + offset;
-					size_t condensed_size = mtl_auth_path_from_buffer(sig_field,
-							curr_len,
-							16,
-							8,
-							&src_rand, &src_path);
-
-					mtl_authpath_free(src_path);
-					mtl_randomizer_free(src_rand);
-
-					/* 
-					* The new signature length and buffer size is made from 3 values
-					*    1. The length of the RRSig fields
-					*    2. The length of the condensed signature
-					*    3. The length of the signed ladder 
-					*/
-					new_sig_len = offset + condensed_size + lsig_len + 32;
-					new_rrset = calloc(1, new_sig_len);
-					if(new_rrset == NULL) {
-						free(qname_ptr);
-    					return 1;
-					}
-					uint8_t* wptr = new_rrset;
-
-					// Copy the condensed signtuare to the new RRSig 
-					// Write the existing condensed signature
-					memcpy(wptr, curr_sig, offset + condensed_size);
-					wptr += offset + condensed_size;
-
-					// Update the Length Field (not couting the length bytes)
-					new_rrset[0] = (uint8_t)(((new_sig_len - 2) >> 8) & 0xff);
-					new_rrset[1] = (uint8_t)(((new_sig_len - 2) >> 0) & 0xff);                
-
-					// Set the Full Signature flag in the RRSIG record to indicate we have a signed ladder
-					new_rrset[20 + qname_len] = 1;
-
-					// Write the full ladder with signature
-					memcpy(wptr, (char*)&dptr[buff_offset], lsig_len);
-
-					// Copy the new signed rrset to the original for validation
-					size_t pre_s = packed_rrset_sizeof(sprd);
-
-					// Allocate the new structure and copy the original over
-					new_prd = regional_alloc(qstate->region, pre_s - sprd->rr_len[oset] + new_sig_len);
-					if(new_prd == NULL) {
-						free(qname_ptr);
-						free(new_rrset);
-						return 1;
-					}
-					memcpy(new_prd, sprd, pre_s);
-					// Update the structure pointers and then copy the new signatures over
-					packed_rrset_ptr_fixup(new_prd);	
-					memcpy(new_prd->rr_data[oset], new_rrset, new_sig_len);	
-					new_prd->rr_len[oset] = new_sig_len;				
-
-				#elif defined(MTL_MODE_EDNS_METHOD)
-					size_t pre_s = packed_rrset_sizeof(sprd);
-
-					// Replace the curr_sig/curr_len with the dptr/dptr_len
-					// Allocate the new structure and copy the original over
-					new_prd = regional_alloc(qstate->region, pre_s - sprd->rr_len[oset] + dptr_len);
-					if(new_prd == NULL) {
-						free(qname_ptr);
-						free(new_rrset);
-						return 1;
-					}
-
-					memcpy(new_prd, sprd, pre_s);
-					// Update the structure pointers and then copy the new signatures over
-					packed_rrset_ptr_fixup(new_prd);	
-					memcpy(new_prd->rr_data[oset], dptr, dptr_len);	
-					new_prd->rr_len[oset] = dptr_len;										
-				#else
-					// This is an error should not get here.
-					assert(0);
-				#endif
-
-				// Switch the referenced RRSet and free the new record temporary memory
-				src->entry.data = new_prd;
-				free(new_rrset);
-            }
-        }          
-
-    }
-
-	free(qname_ptr);
-    return 0;
-}
-
-
 
 /**
  * Prime trust anchor for use.
@@ -936,6 +750,37 @@ validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
 			((struct packed_rrset_data*)chase_reply->rrsets[i-1]->entry.data)->security == sec_status_secure &&
 			dname_strict_subdomain_c(s->rk.dname, chase_reply->rrsets[i-1]->rk.dname)
 			) {
+			/* Check that the CNAME target matches the DNAME
+			 * derivation. Zone changes during the redirection
+			 * lookups or looped DNAMEs can have such a CNAME. */
+			uint8_t expected_target[LDNS_MAX_DOMAINLEN];
+			uint8_t* cname_target = NULL;
+			size_t cname_target_len = 0;
+			get_cname_target(s, &cname_target, &cname_target_len);
+			if(!cname_target ||
+				!derive_cname_from_dname(s, /* CNAME RRset */
+				chase_reply->rrsets[i-1], /* DNAME RRset */
+				expected_target, /* Output buffer */
+				sizeof(expected_target))) {
+				verbose(VERB_ALGO, "DNAME CNAME derivation failed");
+				errinf_ede(qstate, "DNAME CNAME derivation failed", reason_bogus);
+				errinf_origin(qstate, qstate->reply_origin);
+				chase_reply->security = sec_status_bogus;
+				update_reason_bogus(chase_reply, reason_bogus);
+				return 0;
+			}
+			if(query_dname_compare(cname_target, expected_target) != 0) {
+				verbose(VERB_ALGO, "CNAME target mismatch: not synthesized from DNAME");
+				errinf_ede(qstate, "CNAME target mismatch: not synthesized from DNAME", reason_bogus);
+				errinf_dname(qstate, ", for", s->rk.dname);
+				errinf_dname(qstate, "CNAME", cname_target);
+				errinf(qstate, ",");
+				errinf_origin(qstate, qstate->reply_origin);
+				chase_reply->security = sec_status_bogus;
+				update_reason_bogus(chase_reply, reason_bogus);
+				return 0;
+			}
+
 			/* CNAME was synthesized by our own iterator */
 			/* since the DNAME verified, mark the CNAME as secure */
 			((struct packed_rrset_data*)s->entry.data)->security =
@@ -947,19 +792,12 @@ validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
 
 		/* Verify the answer rrset */
 		sec = val_verify_rrset_entry(env, ve, s, key_entry, &reason,
-			&reason_bogus, LDNS_SECTION_ANSWER, qstate, &verified,
-			reasonbuf, sizeof(reasonbuf));
+			&reason_bogus, LDNS_SECTION_ANSWER, qstate, vq,
+			&verified, reasonbuf, sizeof(reasonbuf));
 		/* If the (answer) rrset failed to validate, then this 
 		 * message is BAD. */
         if (sec != sec_status_secure)
         {
-			if (sec == sec_status_extend)
-			{
-				*suspend = 1;
-				return request_updated_ladder(qstate, vq, id, s->rk.dname,
-											s->rk.dname_len, vq->qchase.qclass,
-											ntohs(s->rk.type), i);
-			}
 			log_nametypeclass(VERB_QUERY, "validator: response "
 				"has failed ANSWER rrset:", s->rk.dname,
 				ntohs(s->rk.type), ntohs(s->rk.rrset_class));
@@ -1000,19 +838,12 @@ validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
 			continue;
 		s = chase_reply->rrsets[i];
 		sec = val_verify_rrset_entry(env, ve, s, key_entry, &reason,
-			&reason_bogus, LDNS_SECTION_AUTHORITY, qstate,
+			&reason_bogus, LDNS_SECTION_AUTHORITY, qstate, vq,
 			&verified, reasonbuf, sizeof(reasonbuf));
 		/* If anything in the authority section fails to be secure, 
 		 * we have a bad message. */
         if (sec != sec_status_secure)
         {
-			if (sec == sec_status_extend)
-			{
-				*suspend = 1;
-				return request_updated_ladder(qstate, vq, id, s->rk.dname,
-											s->rk.dname_len, vq->qchase.qclass,
-											ntohs(s->rk.type), i);
-			}
 			log_nametypeclass(VERB_QUERY, "validator: response "
 				"has failed AUTHORITY rrset:", s->rk.dname,
 				ntohs(s->rk.type), ntohs(s->rk.rrset_class));
@@ -1055,7 +886,7 @@ validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
 		if(sname && query_dname_compare(sname, key_entry->name)==0)
 			(void)val_verify_rrset_entry(env, ve, s, key_entry,
 				&reason, NULL, LDNS_SECTION_ADDITIONAL, qstate,
-				&verified, reasonbuf, sizeof(reasonbuf));
+				vq, &verified, reasonbuf, sizeof(reasonbuf));
 		/* the additional section can fail to be secure, 
 		 * it is optional, check signature in case we need
 		 * to clean the additional section later. */
@@ -1124,10 +955,10 @@ validate_suspend_setup_timer(struct module_qstate* qstate,
 		slack += 2;
 	else if(qstate->env->mesh->all.count >= qstate->env->mesh->max_reply_states/4)
 		slack += 1;
-	if(vq->suspend_count > 3)
-		slack += 3;
-	else if(vq->suspend_count > 0)
-		slack += vq->suspend_count;
+	/* One step of back-off after the first suspend so a single bad
+	 * message still yields, but does not grow exponentially on its own. */
+	if(vq->suspend_count > 0)
+		slack += 1;
 	if(slack != 0 && slack <= 12 /* No numeric overflow. */) {
 		usec = usec << slack;
 	}
@@ -1228,6 +1059,29 @@ remove_spurious_authority(struct reply_info* chase_reply,
 }
 
 /**
+ * Cap the number of answer RRsets for validation of type ANY.
+ * This limits the number of RRSIG validations performed.
+ * It is allowed to return a subset of available RRsets when processing
+ * ANY query.
+ * @param chase_reply: the chased reply, shorten if if too long.
+ * @param orig_reply: original reply, remove the records here as well,
+ *	so it can be marked as DNSSEC valid.
+ * @param skip: the number of rrsets skipped in the answer section due to
+ *	CNAME chain that is followed.
+ * @param max_rrsets: the number allowed.
+ */
+static void
+shorten_answer_any(struct reply_info* chase_reply,
+	struct reply_info* orig_reply, size_t skip, size_t max_rrsets)
+{
+	if(chase_reply->an_numrrsets > max_rrsets) {
+		size_t to_rem = chase_reply->an_numrrsets - max_rrsets;
+		val_reply_remove_answers(chase_reply, max_rrsets, to_rem);
+		val_reply_remove_answers(orig_reply, skip+max_rrsets, to_rem);
+	}
+}
+
+/**
  * Given a "positive" response -- a response that contains an answer to the
  * question, and no CNAME chain, validate this response. 
  *
@@ -1254,7 +1108,14 @@ validate_positive_response(struct module_env* env, struct val_env* ve,
 	uint8_t* wc = NULL;
 	size_t wl;
 	int wc_cached = 0;
+	int wc_to_cache = 0;
+	uint8_t* cache_wc = NULL;
+	size_t cache_wl = 0;
+	struct ub_packed_rrset_key* cache_s = NULL;
 	int wc_NSEC_ok = 0;
+	/* This is used to update the RRset cache, with the combination
+	 * of the dname expansion and this wildcard, for security status. */
+	struct ub_packed_rrset_key* wc_rrset = NULL;
 	int nsec3s_seen = 0;
 	size_t i;
 	struct ub_packed_rrset_key* s;
@@ -1273,14 +1134,20 @@ validate_positive_response(struct module_env* env, struct val_env* ve,
 				ntohs(s->rk.type), ntohs(s->rk.rrset_class));
 			chase_reply->security = sec_status_bogus;
 			update_reason_bogus(chase_reply, LDNS_EDE_DNSSEC_BOGUS);
+			if(wc_rrset)
+				((struct packed_rrset_data*)wc_rrset->
+				entry.data)->security = sec_status_bogus;
 			return;
 		}
 		if(wc && !wc_cached && env->cfg->aggressive_nsec) {
-			rrset_cache_update_wildcard(env->rrset_cache, s, wc, wl,
-				env->alloc, *env->now);
+			/* Postpone cache adjust until proof has succeeded. */
+			wc_to_cache = 1;
+			cache_wc = wc;
+			cache_wl = wl;
+			cache_s = s;
 			wc_cached = 1;
 		}
-
+		if(wc) wc_rrset = s;
 	}
 
 	/* validate the AUTHORITY section as well - this will generally be 
@@ -1337,7 +1204,14 @@ validate_positive_response(struct module_env* env, struct val_env* ve,
 			"did not exist");
 		chase_reply->security = sec_status_bogus;
 		update_reason_bogus(chase_reply, LDNS_EDE_DNSSEC_BOGUS);
+		if(wc_rrset)
+			((struct packed_rrset_data*)wc_rrset->
+			entry.data)->security = sec_status_bogus;
 		return;
+	}
+	if(wc_to_cache) {
+		rrset_cache_update_wildcard(env->rrset_cache, cache_s,
+			cache_wc, cache_wl, env->alloc, *env->now);
 	}
 
 	verbose(VERB_ALGO, "Successfully validated positive response");
@@ -1590,16 +1464,20 @@ validate_nameerror_response(struct module_env* env, struct val_env* ve,
  * trusted DNSKEY rrset that signs this response must already have been
  * completed.
  * 
+ * @param env: module env.
  * @param chase_reply: answer to validate.
  */
 static void
-validate_referral_response(struct reply_info* chase_reply)
+validate_referral_response(struct module_env* env, struct reply_info* chase_reply)
 {
-	size_t i;
+	size_t i, count;
 	enum sec_status s;
 	/* message security equals lowest rrset security */
 	chase_reply->security = sec_status_secure;
-	for(i=0; i<chase_reply->rrset_count; i++) {
+	if(env->cfg->val_clean_additional)
+		count = chase_reply->rrset_count;
+	else	count = chase_reply->an_numrrsets+chase_reply->ns_numrrsets;
+	for(i=0; i<count; i++) {
 		s = ((struct packed_rrset_data*)chase_reply->rrsets[i]
 			->entry.data)->security;
 		if(s < chase_reply->security)
@@ -1738,6 +1616,16 @@ validate_any_response(struct module_env* env, struct val_env* ve,
 			"did not exist");
 		chase_reply->security = sec_status_bogus;
 		update_reason_bogus(chase_reply, LDNS_EDE_DNSSEC_BOGUS);
+		/* Make the expanded name and wildcard RRSIG rrsets bogus */
+		for(i=0; i<chase_reply->an_numrrsets; i++) {
+			uint8_t* cwc = NULL;
+			size_t cwl = 0;
+			s = chase_reply->rrsets[i];
+			if(val_rrset_wildcard(s, &cwc, &cwl) && cwc) {
+				((struct packed_rrset_data*)s->
+				entry.data)->security = sec_status_bogus;
+			}
+		}
 		return;
 	}
 
@@ -1775,6 +1663,9 @@ validate_cname_response(struct module_env* env, struct val_env* ve,
 	uint8_t* wc = NULL;
 	size_t wl;
 	int wc_NSEC_ok = 0;
+	/* This is used to update the RRset cache, with the combination
+	 * of the dname expansion and this wildcard, for security status. */
+	struct ub_packed_rrset_key* wc_rrset = NULL;
 	int nsec3s_seen = 0;
 	size_t i;
 	struct ub_packed_rrset_key* s;
@@ -1795,6 +1686,7 @@ validate_cname_response(struct module_env* env, struct val_env* ve,
 			update_reason_bogus(chase_reply, LDNS_EDE_DNSSEC_BOGUS);
 			return;
 		}
+		if(wc) wc_rrset = s;
 		
 		/* Refuse wildcarded DNAMEs rfc 4597. 
 		 * Do not follow a wildcarded DNAME because 
@@ -1806,6 +1698,9 @@ validate_cname_response(struct module_env* env, struct val_env* ve,
 				ntohs(s->rk.type), ntohs(s->rk.rrset_class));
 			chase_reply->security = sec_status_bogus;
 			update_reason_bogus(chase_reply, LDNS_EDE_DNSSEC_BOGUS);
+			if(wc_rrset)
+				((struct packed_rrset_data*)wc_rrset->
+				entry.data)->security = sec_status_bogus;
 			return;
 		}
 
@@ -1870,6 +1765,9 @@ validate_cname_response(struct module_env* env, struct val_env* ve,
 			"did not exist");
 		chase_reply->security = sec_status_bogus;
 		update_reason_bogus(chase_reply, LDNS_EDE_DNSSEC_BOGUS);
+		if(wc_rrset)
+			((struct packed_rrset_data*)wc_rrset->
+			entry.data)->security = sec_status_bogus;
 		return;
 	}
 
@@ -2074,14 +1972,7 @@ processInit(struct module_qstate* qstate, struct val_qstate* vq,
 	lookup_name = vq->qchase.qname;
 	lookup_len = vq->qchase.qname_len;
 	/* for type DS look at the parent side for keys/trustanchor */
-	/* also for NSEC not at apex */
-	if(vq->qchase.qtype == LDNS_RR_TYPE_DS ||
-		(vq->qchase.qtype == LDNS_RR_TYPE_NSEC && 
-		 vq->orig_msg->rep->rrset_count > vq->rrset_skip &&
-		 ntohs(vq->orig_msg->rep->rrsets[vq->rrset_skip]->rk.type) ==
-		 LDNS_RR_TYPE_NSEC &&
-		 !(vq->orig_msg->rep->rrsets[vq->rrset_skip]->
-		 rk.flags&PACKED_RRSET_NSEC_AT_APEX))) {
+	if(vq->qchase.qtype == LDNS_RR_TYPE_DS) {
 		dname_remove_label(&lookup_name, &lookup_len);
 	}
 
@@ -2118,13 +2009,15 @@ processInit(struct module_qstate* qstate, struct val_qstate* vq,
 		anchor = anchors_lookup(qstate->env->anchors, 
 			lookup_name, lookup_len, vq->qchase.qclass);
 		if(!anchor) { /* unsigned parent denies anchor*/
-			verbose(VERB_QUERY, "unsigned parent zone denies"
-				" trust anchor, indeterminate");
-			vq->chase_reply->security = sec_status_indeterminate;
-			update_reason_bogus(vq->chase_reply, LDNS_EDE_DNSSEC_INDETERMINATE);
+			verbose(VERB_ALGO, "unsigned parent zone denies"
+				" trust anchor, thus bogus");
+			errinf_ede(qstate, "unsigned parent zone denies trust anchor, thus bogus", LDNS_EDE_DNSSEC_BOGUS);
+			vq->chase_reply->security = sec_status_bogus;
+			update_reason_bogus(vq->chase_reply, LDNS_EDE_DNSSEC_BOGUS);
 			vq->state = VAL_FINISHED_STATE;
 			return 1;
 		}
+		vq->parent_denial_must_be_secure = 1;
 		verbose(VERB_ALGO, "trust anchor NXDOMAIN by signed parent");
 	} else if(subtype == VAL_CLASS_POSITIVE &&
 		qstate->qinfo.qtype == LDNS_RR_TYPE_DNSKEY &&
@@ -2446,7 +2339,7 @@ processValidate(struct module_qstate* qstate, struct val_qstate* vq,
 			key_entry_get_reason_bogus(vq->key_entry));
 		errinf_ede(qstate, "while building chain of trust",
 			key_entry_get_reason_bogus(vq->key_entry));
-		if(vq->restart_count >= ve->max_restart)
+		if(!val_can_restart(qstate, vq, ve))
 			key_cache_insert(ve->kcache, vq->key_entry,
 				qstate->env->cfg->val_log_level >= 2);
 		return 1;
@@ -2469,6 +2362,9 @@ processValidate(struct module_qstate* qstate, struct val_qstate* vq,
 		&vq->qchase, vq->orig_msg->rep, vq->rrset_skip);
 	if(subtype != VAL_CLASS_REFERRAL)
 		remove_spurious_authority(vq->chase_reply, vq->orig_msg->rep);
+	if(subtype == VAL_CLASS_ANY)
+		shorten_answer_any(vq->chase_reply, vq->orig_msg->rep,
+			vq->rrset_skip, MAX_RRSETS_ANY_VALIDATED);
 
 	/* check signatures in the message; 
 	 * answer and authority must be valid, additional is only checked. */
@@ -2591,7 +2487,7 @@ processValidate(struct module_qstate* qstate, struct val_qstate* vq,
 
 		case VAL_CLASS_REFERRAL:
 			verbose(VERB_ALGO, "Validating a referral response");
-			validate_referral_response(vq->chase_reply);
+			validate_referral_response(qstate->env, vq->chase_reply);
 			verbose(VERB_DETAIL, "validate(referral): %s",
 			  	sec_status_to_string(
 				vq->chase_reply->security));
@@ -2646,6 +2542,15 @@ processFinished(struct module_qstate* qstate, struct val_qstate* vq,
 	enum val_classification subtype = val_classify_response(
 		qstate->query_flags, &qstate->qinfo, &vq->qchase, 
 		vq->orig_msg->rep, vq->rrset_skip);
+	if(vq->parent_denial_must_be_secure) {
+		if(vq->chase_reply->security != sec_status_secure &&
+			vq->chase_reply->security != sec_status_bogus) {
+			verbose(VERB_ALGO, "parent denial of trust island subdomain is not secure, thus bogus");
+			vq->chase_reply->security = sec_status_bogus;
+			update_reason_bogus(vq->chase_reply, LDNS_EDE_DNSSEC_BOGUS);
+			errinf_ede(qstate, "parent denial of trust island subdomain is not secure, thus bogus", LDNS_EDE_DNSSEC_BOGUS);
+		}
+	}
 
 	/* store overall validation result in orig_msg */
 	if(vq->rrset_skip == 0) {
@@ -2665,15 +2570,17 @@ processFinished(struct module_qstate* qstate, struct val_qstate* vq,
 	}
 
 	if(subtype == VAL_CLASS_REFERRAL) {
-		/* for a referral, move to next unchecked rrset and check it*/
-		vq->rrset_skip = val_next_unchecked(vq->orig_msg->rep, 
-			vq->rrset_skip);
-		if(vq->rrset_skip < vq->orig_msg->rep->rrset_count) {
-			/* and restart for this rrset */
-			verbose(VERB_ALGO, "validator: go to next rrset");
-			vq->chase_reply->security = sec_status_unchecked;
-			vq->state = VAL_INIT_STATE;
-			return 1;
+		if(qstate->env->cfg->val_clean_additional) {
+			/* for a referral, move to next unchecked rrset and check it*/
+			vq->rrset_skip = val_next_unchecked(vq->orig_msg->rep, 
+				vq->rrset_skip);
+			if(vq->rrset_skip < vq->orig_msg->rep->rrset_count) {
+				/* and restart for this rrset */
+				verbose(VERB_ALGO, "validator: go to next rrset");
+				vq->chase_reply->security = sec_status_unchecked;
+				vq->state = VAL_INIT_STATE;
+				return 1;
+			}
 		}
 		/* referral chase is done */
 	}
@@ -2715,8 +2622,10 @@ processFinished(struct module_qstate* qstate, struct val_qstate* vq,
 	/* if the result is bogus - set message ttl to bogus ttl to avoid
 	 * endless bogus revalidation */
 	if(vq->orig_msg->rep->security == sec_status_bogus) {
+		struct msgreply_entry* e;
+
 		/* see if we can try again to fetch data */
-		if(vq->restart_count < ve->max_restart) {
+		if(val_can_restart(qstate, vq, ve)) {
 			verbose(VERB_ALGO, "validation failed, "
 				"blacklist and retry to fetch data");
 			val_blacklist(&qstate->blacklist, qstate->region, 
@@ -2729,10 +2638,51 @@ processFinished(struct module_qstate* qstate, struct val_qstate* vq,
 			return 0;
 		}
 
+		if(qstate->env->cfg->serve_expired &&
+			(e=msg_cache_lookup(qstate->env, qstate->qinfo.qname,
+			qstate->qinfo.qname_len, qstate->qinfo.qtype,
+			qstate->qinfo.qclass, qstate->query_flags,
+			0 /*now; allow expired*/,
+			1 /*wr; we may update the data*/))) {
+			struct reply_info* rep = (struct reply_info*)e->entry.data;
+			if(rep && rep->security > sec_status_bogus &&
+				(!qstate->env->cfg->serve_expired_ttl ||
+				 qstate->env->cfg->serve_expired_ttl_reset ||
+				*qstate->env->now <= rep->serve_expired_ttl)) {
+				verbose(VERB_ALGO, "validation failed but "
+					"previously cached valid response "
+					"exists; set serve-expired-norec-ttl "
+					"for response in cache");
+				rep->serve_expired_norec_ttl = NORR_TTL +
+					*qstate->env->now;
+				if(qstate->env->cfg->serve_expired_ttl_reset &&
+					*qstate->env->now + qstate->env->cfg->serve_expired_ttl
+					> rep->serve_expired_ttl) {
+					verbose(VERB_ALGO, "reset serve-expired-ttl for "
+						"valid response in cache");
+					rep->serve_expired_ttl = *qstate->env->now +
+						qstate->env->cfg->serve_expired_ttl;
+				}
+				/* Return an error response.
+				 * If serve-expired-client-timeout is enabled,
+				 * the client-timeout logic will try to find an
+				 * (expired) answer in the cache as last
+				 * resort. If it is not enabled, expired
+				 * answers are already used before the mesh
+				 * activation. */
+				qstate->return_rcode = LDNS_RCODE_SERVFAIL;
+				qstate->return_msg = NULL;
+				qstate->ext_state[id] = module_finished;
+				lock_rw_unlock(&e->entry.lock);
+				return 0;
+			}
+			lock_rw_unlock(&e->entry.lock);
+		}
+
 		vq->orig_msg->rep->ttl = ve->bogus_ttl;
 		vq->orig_msg->rep->prefetch_ttl = 
 			PREFETCH_TTL_CALC(vq->orig_msg->rep->ttl);
-		vq->orig_msg->rep->serve_expired_ttl = 
+		vq->orig_msg->rep->serve_expired_ttl =
 			vq->orig_msg->rep->ttl + qstate->env->cfg->serve_expired_ttl;
 		if((qstate->env->cfg->val_log_level >= 1 ||
 			qstate->env->cfg->log_servfail) &&
@@ -2792,14 +2742,24 @@ processFinished(struct module_qstate* qstate, struct val_qstate* vq,
 
 	/* Update rep->reason_bogus as it is the one being cached */
 	update_reason_bogus(vq->orig_msg->rep, errinf_to_reason_bogus(qstate));
+	if(vq->orig_msg->rep->security != sec_status_bogus &&
+		vq->orig_msg->rep->security != sec_status_secure_sentinel_fail
+		&& vq->orig_msg->rep->reason_bogus == LDNS_EDE_DNSSEC_BOGUS) {
+		/* Not interested in any DNSSEC EDE here, validator by default
+		 * uses LDNS_EDE_DNSSEC_BOGUS;
+		 * TODO revisit default value for the module */
+		vq->orig_msg->rep->reason_bogus = LDNS_EDE_NONE;
+	}
+
 	/* store results in cache */
-	if(qstate->query_flags&BIT_RD) {
+	if((qstate->query_flags&BIT_RD)) {
 		/* if secure, this will override cache anyway, no need
 		 * to check if from parentNS */
 		if(!qstate->no_cache_store) {
 			if(!dns_cache_store(qstate->env, &vq->orig_msg->qinfo,
-				vq->orig_msg->rep, 0, qstate->prefetch_leeway, 0, NULL,
-				qstate->query_flags, qstate->qstarttime)) {
+				vq->orig_msg->rep, 0, qstate->prefetch_leeway,
+				0, qstate->region, qstate->query_flags,
+				qstate->qstarttime, qstate->is_valrec)) {
 				log_err("out of memory caching validator results");
 			}
 		}
@@ -2807,8 +2767,9 @@ processFinished(struct module_qstate* qstate, struct val_qstate* vq,
 		/* for a referral, store the verified RRsets */
 		/* and this does not get prefetched, so no leeway */
 		if(!dns_cache_store(qstate->env, &vq->orig_msg->qinfo,
-			vq->orig_msg->rep, 1, 0, 0, NULL,
-			qstate->query_flags, qstate->qstarttime)) {
+			vq->orig_msg->rep, 1, 0, 0, qstate->region,
+			qstate->query_flags, qstate->qstarttime,
+			qstate->is_valrec)) {
 			log_err("out of memory caching validator results");
 		}
 	}
@@ -2887,13 +2848,23 @@ val_operate(struct module_qstate* qstate, enum module_ev event, int id,
 		if(!needs_validation(qstate, qstate->return_rcode, 
 			qstate->return_msg)) {
 			/* no need to validate this */
-			if(qstate->return_msg)
+			/* For valrec responses, leave at sec_status_unchecked,
+			 * no security status has been requested for it. */
+			if(qstate->return_msg && !qstate->is_valrec)
 				qstate->return_msg->rep->security =
 					sec_status_indeterminate;
 			qstate->ext_state[id] = module_finished;
 			return;
 		}
 		if(already_validated(qstate->return_msg)) {
+			qstate->ext_state[id] = module_finished;
+			return;
+		}
+		if(qstate->rpz_applied) {
+			verbose(VERB_ALGO, "rpz applied, mark it as insecure");
+			if(qstate->return_msg)
+				qstate->return_msg->rep->security =
+					sec_status_insecure;
 			qstate->ext_state[id] = module_finished;
 			return;
 		}
@@ -2946,6 +2917,7 @@ val_operate(struct module_qstate* qstate, enum module_ev event, int id,
  * 	(this rrset is allocated in the wrong region, not the qstate).
  * @param ta: trust anchor.
  * @param qstate: qstate that needs key.
+ * @param vq: validator qstate.
  * @param id: module id.
  * @param sub_qstate: the sub query state, that is the lookup that fetched
  *	the trust anchor data, it contains error information for the answer.
@@ -2956,8 +2928,8 @@ val_operate(struct module_qstate* qstate, enum module_ev event, int id,
  */
 static struct key_entry_key*
 primeResponseToKE(struct ub_packed_rrset_key* dnskey_rrset, 
-	struct trust_anchor* ta, struct module_qstate* qstate, int id,
-	struct module_qstate* sub_qstate)
+	struct trust_anchor* ta, struct module_qstate* qstate,
+	struct val_qstate* vq, int id, struct module_qstate* sub_qstate)
 {
 	struct val_env* ve = (struct val_env*)qstate->env->modinfo[id];
 	struct key_entry_key* kkey = NULL;
@@ -2997,28 +2969,18 @@ primeResponseToKE(struct ub_packed_rrset_key* dnskey_rrset,
 	/* attempt to verify with trust anchor DS and DNSKEY */
 	kkey = val_verify_new_DNSKEYs_with_ta(qstate->region, qstate->env, ve, 
 		dnskey_rrset, ta->ds_rrset, ta->dnskey_rrset, downprot,
-		&reason, &reason_bogus, qstate, reasonbuf, sizeof(reasonbuf));
+		&reason, &reason_bogus, qstate, vq, reasonbuf,
+		sizeof(reasonbuf));
 	if(!kkey) {
 		log_err("out of memory: verifying prime TA");
 		return NULL;
 	}
 	if(key_entry_isgood(kkey))
 		sec = sec_status_secure;
-	else if(key_entry_needfullsig(kkey))
-		sec = sec_status_extend;
 	else
 		sec = sec_status_bogus;
 	verbose(VERB_DETAIL, "validate keys with anchor(DS): %s", 
 		sec_status_to_string(sec));
-
-	if(sec == sec_status_extend) {
-		log_nametypeclass(VERB_OPS, "failed to prime trust anchor -- "
-			"DNSKEY requires updated MTL ladder to complete validation", 
-			ta->name, LDNS_RR_TYPE_DNSKEY, ta->dclass);
-		//in this case, we return a (the same) bad key with the wait_full_sig flag set
-		//	so process_prime_response() knows to request the updated ladder
-		return kkey;
-	}
 
 	if(sec != sec_status_secure) {
 		log_nametypeclass(VERB_OPS, "failed to prime trust anchor -- "
@@ -3109,7 +3071,7 @@ ds_response_to_ke(struct module_qstate* qstate, struct val_qstate* vq,
 		struct ub_packed_rrset_key* ds;
 		enum sec_status sec;
 		ds = reply_find_answer_rrset(qinfo, msg->rep);
-		/* If there was no DS rrset, then we have mis-classified 
+		/* If there was no DS rrset, then we have misclassified
 		 * this message. */
 		if(!ds) {
 			log_warn("internal error: POSITIVE DS response was "
@@ -3122,7 +3084,7 @@ ds_response_to_ke(struct module_qstate* qstate, struct val_qstate* vq,
 		 * bogus, then we are done. */
 		sec = val_verify_rrset_entry(qstate->env, ve, ds,
 			vq->key_entry, &reason, &reason_bogus,
-			LDNS_SECTION_ANSWER, qstate, &verified, reasonbuf,
+			LDNS_SECTION_ANSWER, qstate, vq, &verified, reasonbuf,
 			sizeof(reasonbuf));
 		if(sec != sec_status_secure) {
 			verbose(VERB_DETAIL, "DS rrset in DS response did "
@@ -3173,7 +3135,7 @@ ds_response_to_ke(struct module_qstate* qstate, struct val_qstate* vq,
 		/* Try to prove absence of the DS with NSEC */
 		sec = val_nsec_prove_nodata_dsreply(
 			qstate->env, ve, qinfo, msg->rep, vq->key_entry, 
-			&proof_ttl, &reason, &reason_bogus, qstate,
+			&proof_ttl, &reason, &reason_bogus, qstate, vq,
 			reasonbuf, sizeof(reasonbuf));
 		switch(sec) {
 			case sec_status_secure:
@@ -3211,7 +3173,7 @@ ds_response_to_ke(struct module_qstate* qstate, struct val_qstate* vq,
 		sec = nsec3_prove_nods(qstate->env, ve, 
 			msg->rep->rrsets + msg->rep->an_numrrsets,
 			msg->rep->ns_numrrsets, qinfo, vq->key_entry, &reason,
-			&reason_bogus, qstate, &vq->nsec3_cache_table,
+			&reason_bogus, qstate, vq, &vq->nsec3_cache_table,
 			reasonbuf, sizeof(reasonbuf));
 		switch(sec) {
 			case sec_status_insecure:
@@ -3279,9 +3241,65 @@ ds_response_to_ke(struct module_qstate* qstate, struct val_qstate* vq,
 		}
 		sec = val_verify_rrset_entry(qstate->env, ve, cname,
 			vq->key_entry, &reason, &reason_bogus,
-			LDNS_SECTION_ANSWER, qstate, &verified, reasonbuf,
+			LDNS_SECTION_ANSWER, qstate, vq, &verified, reasonbuf,
 			sizeof(reasonbuf));
 		if(sec == sec_status_secure) {
+			/* Check for wildcard expansion */
+			uint8_t* wc = NULL;
+			size_t wl = 0;
+
+			if(!val_rrset_wildcard(cname, &wc, &wl)) {
+				verbose(VERB_ALGO, "CNAME has inconsistent wildcard signatures");
+				reason = "wildcard CNAME inconsistent signatures";
+				errinf_ede(qstate, reason, reason_bogus);
+				goto return_bogus;
+			}
+
+			if(wc != NULL) {
+				/* Wildcard expansion detected - require NSEC proof */
+				/* So this is a wildcard CNAME response to DS.
+				 * If the wildcard is bogus then we have bogus.
+				 * If the wildcard is true, then there is
+				 * not a referral point here or lower,
+				 * that can be insecure,
+				 * and also no DS records, here or lower. */
+				/* For a valid chain, to DS, but this
+				 * wildcard CNAME happens in a middle label,
+				 * then that can not happen, because there is
+				 * data under that label, and thus the wildcard
+				 * should not expand.
+				 * If we are going to the wildcard, that also
+				 * does not expand the wildcard, when above it.
+				 * So for valids lookup chains to DS, no
+				 * wildcard CNAME is expected on middle labels.
+				 * For lookups to an insecure point, the
+				 * delegation is information under the label,
+				 * and thus the wildcard does not expand.
+				 * So, no insecure point is possible.
+				 * Can not get a valid chain of trust, or
+				 * to a delegation point for insecure.
+				 * Or the wildcard, its nxdomain for the qname
+				 * proof, is invalid, in which case this is
+				 * a bogus reply.
+				 * If this was a lookup where a wildcard
+				 * expansion is genuinely expected, eg,
+				 * a dnssec valid wildcard query, then the
+				 * lookup should go to the right point, and
+				 * not into the wildcard under the zone name.
+				 * For insecure, or wildcard missing
+				 * signatures, it would have to have found
+				 * the DS or insecure point earlier, in the
+				 * downwards search.
+				 * So for missing signatures, it turns the
+				 * missing signatures into a failure to the
+				 * wildcard CNAME, as the reported log.
+				 */
+				verbose(VERB_ALGO, "wildcard CNAME in chain of trust means no DS can be found and it is also not a delegation point that can be insecure");
+				reason = "wildcard CNAME in chain of trust means no DS found and it is also not a delegation point that can be insecure";
+				errinf_ede(qstate, reason, reason_bogus);
+				goto return_bogus;
+			}
+
 			verbose(VERB_ALGO, "CNAME validated, "
 				"proof that DS does not exist");
 			/* and that it is not a referral point */
@@ -3344,9 +3362,20 @@ process_ds_response(struct module_qstate* qstate, struct val_qstate* vq,
 	uint8_t* olds = vq->empty_DS_name;
 	int ret;
 	*suspend = 0;
+	vq->num_nsec_attempts = 0;
 	vq->empty_DS_name = NULL;
+	if(sub_qstate && sub_qstate->rpz_applied) {
+		verbose(VERB_ALGO, "rpz was applied to the DS lookup, "
+			"make it insecure");
+		vq->key_entry = NULL;
+		vq->state = VAL_FINISHED_STATE;
+		vq->chase_reply->security = sec_status_insecure;
+		return;
+	}
 	ret = ds_response_to_ke(qstate, vq, id, rcode, msg, qinfo, &dske,
 		sub_qstate);
+	/* New NSEC attempt count for next message validation. */
+	vq->num_nsec_attempts = 0;
 	if(ret != 0) {
 		switch(ret) {
 		case 1:
@@ -3388,7 +3417,7 @@ process_ds_response(struct module_qstate* qstate, struct val_qstate* vq,
 		vq->chain_blacklist = NULL; /* fresh blacklist for next part*/
 		/* Keep the forState.state on FINDKEY. */
 	} else if(key_entry_isbad(dske) 
-		&& vq->restart_count < ve->max_restart) {
+		&& val_can_restart(qstate, vq, ve)) {
 		vq->empty_DS_name = olds;
 		val_blacklist(&vq->chain_blacklist, qstate->region, origin, 1);
 		qstate->errinf = NULL;
@@ -3438,6 +3467,16 @@ process_dnskey_response(struct module_qstate* qstate, struct val_qstate* vq,
 	char* reason = NULL;
 	sldns_ede_code reason_bogus = LDNS_EDE_DNSSEC_BOGUS;
 
+	vq->num_nsec_attempts = 0;
+	if(sub_qstate && sub_qstate->rpz_applied) {
+		verbose(VERB_ALGO, "rpz was applied to the DNSKEY lookup, "
+			"make it insecure");
+		vq->key_entry = NULL;
+		vq->state = VAL_FINISHED_STATE;
+		vq->chase_reply->security = sec_status_insecure;
+		return;
+	}
+
 	if(rcode == LDNS_RCODE_NOERROR)
 		dnskey = reply_find_answer_rrset(qinfo, msg->rep);
 
@@ -3448,7 +3487,7 @@ process_dnskey_response(struct module_qstate* qstate, struct val_qstate* vq,
 		verbose(VERB_DETAIL, "Missing DNSKEY RRset in response to "
 			"DNSKEY query.");
 
-		if(vq->restart_count < ve->max_restart) {
+		if(val_can_restart(qstate, vq, ve)) {
 			val_blacklist(&vq->chain_blacklist, qstate->region,
 				origin, 1);
 			qstate->errinf = NULL;
@@ -3485,7 +3524,9 @@ process_dnskey_response(struct module_qstate* qstate, struct val_qstate* vq,
 	downprot = qstate->env->cfg->harden_algo_downgrade;
 	vq->key_entry = val_verify_new_DNSKEYs(qstate->region, qstate->env,
 		ve, dnskey, vq->ds_rrset, downprot, &reason, &reason_bogus,
-		qstate, reasonbuf, sizeof(reasonbuf));
+		qstate, vq, reasonbuf, sizeof(reasonbuf));
+	/* New NSEC attempt count for next message validation. */
+	vq->num_nsec_attempts = 0;
 
 	if(!vq->key_entry) {
 		log_err("out of memory in verify new DNSKEYs");
@@ -3496,33 +3537,11 @@ process_dnskey_response(struct module_qstate* qstate, struct val_qstate* vq,
 	 * state. */
 	if(!key_entry_isgood(vq->key_entry)) {
 		if(key_entry_isbad(vq->key_entry)) {
-			if(vq->restart_count < ve->max_restart) {
-				if(key_entry_needfullsig(vq->key_entry)) {
-					//remove if prod
-					verbose(VERB_ALGO, "process_dnskey_response(), validator.c, attempting to request_updated_ladder()");
-
-					//if the key failed validation because it doesn't have a ladder
-					//then re fetch the key with the ladder and try again
-					struct reply_info* og_reply = msg->rep;		//equivalent to "chase_reply" in validate_msg_signatures()
-					size_t dnskey_i = 0;						//equivalent to "i" in validate_msg_signatures()
-					for (dnskey_i = 0; dnskey_i < og_reply->rrset_count; dnskey_i++) {	//find index of dnskey within rrset
-						if (dnskey == (og_reply->rrsets)[dnskey_i]) {					//raw ptr (addr) comparison
-							break;									//had to do this because
-						}											//	request_updated_ladder() and process_updated_ladder()
-					}												//	only works on rrset indexes
-					assert((og_reply->rrsets)[dnskey_i] == dnskey);	//	not the ptr to the item pointed by said index itself
-					if( request_updated_ladder(qstate, vq, id,
-							dnskey->rk.dname, dnskey->rk.dname_len,
-							vq->qchase.qclass, ntohs(dnskey->rk.type),
-							dnskey_i) != 0) {
-								verbose(VERB_ALGO, "process_dnskey_response(), validator.c, unable to request_updated_ladder()");
-							}
-				} else {
-					//else key failed validation because it doesn't match RRSIG
-					//then (allow to) blacklist region
-					val_blacklist(&vq->chain_blacklist,
-						qstate->region, origin, 1);
-				}
+			if(val_can_restart(qstate, vq, ve)) {
+				//else key failed validation because it doesn't match RRSIG
+				//then (allow to) blacklist region
+				val_blacklist(&vq->chain_blacklist,
+					qstate->region, origin, 1);
 
 				qstate->errinf = NULL;
 				vq->restart_count++;
@@ -3575,6 +3594,7 @@ process_prime_response(struct module_qstate* qstate, struct val_qstate* vq,
 	struct trust_anchor* ta = anchor_find(qstate->env->anchors, 
 		vq->trust_anchor_name, vq->trust_anchor_labs,
 		vq->trust_anchor_len, vq->qchase.qclass);
+	vq->num_nsec_attempts = 0;
 	if(!ta) {
 		/* trust anchor revoked, restart with less anchors */
 		vq->state = VAL_INIT_STATE;
@@ -3593,39 +3613,25 @@ process_prime_response(struct module_qstate* qstate, struct val_qstate* vq,
 
 	if(ta->autr) {
 		if(!autr_process_prime(qstate->env, ve, ta, dnskey_rrset,
-			qstate)) {
+			qstate, vq)) {
+			/* New NSEC attempt count for next message validation. */
+			vq->num_nsec_attempts = 0;
 			/* trust anchor revoked, restart with less anchors */
 			vq->state = VAL_INIT_STATE;
 			vq->trust_anchor_name = NULL;
 			return;
 		}
 	}
-	vq->key_entry = primeResponseToKE(dnskey_rrset, ta, qstate, id,
+	vq->key_entry = primeResponseToKE(dnskey_rrset, ta, qstate, vq, id,
 		sub_qstate);
 	lock_basic_unlock(&ta->lock);
+	/* New NSEC attempt count for next message validation. */
+	vq->num_nsec_attempts = 0;
 	if(vq->key_entry) {
 		if(key_entry_isbad(vq->key_entry) 
-			&& vq->restart_count < ve->max_restart) {
-			if(key_entry_needfullsig(vq->key_entry)) {
-				//key failed validation because it didn't have ladder, refetch key with ladder
-				struct reply_info* og_reply = msg->rep;		//equivalent to "chase_reply" in validate_msg_signatures()
-				size_t dnskey_i = 0;						//equivalent to "i" in validate_msg_signatures()
-				for (dnskey_i = 0; dnskey_i < og_reply->rrset_count; dnskey_i++) {
-					if (dnskey_rrset == (og_reply->rrsets)[dnskey_i]) {
-						break;
-					}
-				}
-				assert((og_reply->rrsets)[dnskey_i] == dnskey_rrset);	
-				if( request_updated_ladder(qstate, vq, id,
-						dnskey_rrset->rk.dname, dnskey_rrset->rk.dname_len,
-						vq->qchase.qclass, ntohs(dnskey_rrset->rk.type),
-						dnskey_i) != 0) {
-							verbose(VERB_ALGO, "process_dnskey_response(), validator.c, unable to request_updated_ladder()");
-				}		
-			} else {
+			&& val_can_restart(qstate, vq, ve)) {
 				val_blacklist(&vq->chain_blacklist, qstate->region,
 					origin, 1);
-			}
 
 			qstate->errinf = NULL;
 			vq->restart_count++;
@@ -3668,17 +3674,16 @@ val_inform_super(struct module_qstate* qstate, int id,
 		verbose(VERB_ALGO, "super: has no validator state");
 		return;
 	}
+	/* Pick up the global quota limit from the subquery. */
+	if(qstate->global_quota_reached > qstate->global_quota_started) {
+		super->global_quota_reached += qstate->global_quota_reached -
+			qstate->global_quota_started;
+	}
 	if(vq->wait_prime_ta) {
 		vq->wait_prime_ta = 0;
 		process_prime_response(super, vq, id, qstate->return_rcode,
 			qstate->return_msg, qstate->reply_origin, qstate);
 		return;
-	}
-	if(vq->wait_full_sig) {
-       process_updated_ladder(super, vq, id, qstate->return_rcode,
-                               qstate->return_msg, qstate->reply_origin, &qstate->qinfo);
-        vq->wait_full_sig = 0;
-        return;
 	}
 	if(qstate->qinfo.qtype == LDNS_RR_TYPE_DS) {
 		int suspend;
@@ -3696,7 +3701,7 @@ val_inform_super(struct module_qstate* qstate, int id,
 		if(suspend) {
 			/* deep copy the return_msg to vq->sub_ds_msg; it will
 			 * be resumed later in the super state with the caveat
-			 * that the initial calculations will be re-caclulated
+			 * that the initial calculations will be re-calculated
 			 * and re-suspended there before continuing. */
 			vq->sub_ds_msg = dns_msg_deepcopy_region(
 				qstate->return_msg, super->region);

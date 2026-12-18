@@ -56,13 +56,6 @@ PQC_DNSSEC_ALGOS *val_algo_id_props(uint8_t algo);
 int val_algo_is_mtl(uint8_t algo);
 
 /**
- * Get the PQC Algorithm String for LibOQS by ID
- * @param algo Algorithm ID
- * @return NULL if not valid, String if valid
- */
-char* val_algo_get_oqs_str(uint8_t algo);
-
-/**
  * Get the PQC Algorithm hash length value
  * @param algo Algorithm ID
  * @return size of hash in bytes
@@ -76,5 +69,14 @@ size_t val_algo_get_hash_size(uint8_t algo);
  */
 size_t val_algo_get_condensed_offset(uint8_t algo);
 
+/**
+ * MTL Library get the length of the condensed signature from a signature buffer
+ * @param buffer     pointer to the signed ladder bytes
+ * @param buffer_len length of the signed ladder in bytes
+ * @param hash_size  size of the hash for the specific algorithm
+ * @return length in bytes of the condensed signature
+ */
+size_t val_algo_mtl_sig_buffer_condensed_sig_len(uint8_t *buffer, size_t buffer_len,
+                                        uint16_t hash_size);
 
 #endif // __VAL_PQC_ALGO__

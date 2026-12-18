@@ -60,7 +60,7 @@
 #include "services/cache/ladder.h"
 
 #include <mtllib/mtllib.h>
-#include <oqs/sig.h>
+#include <ctype.h>
 
 /**
  * Check if the algorithm is a post-quantum algorithm
@@ -77,19 +77,35 @@ pqalgo_is_post_quantum_algorithm(int algo)
 }
 
 /**
- * Check if the algorithm is an algorithm (directly) from liboqs
+ * Check if the algorithm uses OpenSSL to verify a
+ * standlone (non-MTL) algorithm.
  * @param algo: DNSKEY algorithm.
  * @return 1 if it is and 0 if it is not
  */
 uint8_t
-pqalgo_is_liboqs_algorithm(int algo)
+pqalgo_is_openssl_algorithm(int algo)
 {
     PQC_DNSSEC_ALGOS* alg = val_algo_id_props(algo);
-    if ((alg != NULL) && (alg->library == ALGO_LIBOQS)) {
+    if ((alg != NULL) && (alg->library == ALGO_OPENSSL)) {
         return 1;
     }
     return 0;
 }
+
+/**
+ * Get the OpenSSL algorithm name for a standalone PQC algorithm.
+ * @param algo: DNSKEY algorithm.
+ * @return the name or NULL if not standalone
+ */
+ const char*
+ pqalgo_get_openssl_name(int algo)
+ {
+    PQC_DNSSEC_ALGOS* alg = val_algo_id_props(algo);
+    if ((alg != NULL) && (alg->library == ALGO_OPENSSL)) {
+        return alg->name;
+    }
+    return NULL;
+ }
 
 
 /**
@@ -138,29 +154,36 @@ pqalgo_get_pqc_key_size(int algo)
 }
 
 /**
- * Check if the MTL signature is a full signature
+ * Check if the MTL signature is a full signature (codensed, signed ladder)
+ * which is determined by length.
  * @param sig: the RRSIG data buffer with the signature
+ * @param siglen: length of the signature
+ * @param algo_id: The DNSSEC algorithm ID for this signature
  * @return 1 if it is and 0 if it is not
  */
 uint8_t
-pqalgo_verify_mtl_full_signature(unsigned char *sig)
+pqalgo_verify_mtl_full_signature(unsigned char *sig, size_t siglen, uint8_t algo_id)
 {
-    if (sig == NULL)
-    {
+#ifdef PQC_ALGO_MTL_ENABLED
+    if (!pqalgo_is_mtl_mode_algorithm(algo_id)) {
         return 0;
     }
-    switch (sig[0])
-    {
-    case 1:
-        return 1;
-        break;
-    case 0:
-        return 0;
-        break;
-    default:
-        // This is a invalid signature...
+
+    MTLLIB_BUFFER *sig_buffer = NULL;
+    size_t condensed_len = 0;
+    if ((sig == NULL) || (siglen == 0)) {
         return 0;
     }
+    if (mtllib_buffer_initialize(&sig_buffer, siglen, sig) != MTLLIB_OK) {
+        return 0;
+    }
+    uint16_t hash_size = val_algo_get_hash_size(algo_id);
+    condensed_len = mtllib_sig_buffer_condensed_sig_len(sig_buffer, hash_size);
+    mtllib_buffer_free(sig_buffer);
+    return ((condensed_len > 0) && (condensed_len < siglen)) ? 1 : 0;
+#else
+    return 0;
+#endif
 }
 
 #ifdef PQC_ALGO_MTL_ENABLED
@@ -187,6 +210,12 @@ struct domain_name * pqalgo_get_rrsig_signers_name(sldns_buffer * rrsig) {
     signer_name->length++; // Include Null terminator
     sldns_buffer_read_at(rrsig, RRSET_SIGNERSNAME_OFFSET, signer_name->labels, signer_name->length);
     
+    for (int i = 0; i<signer_name->length; i++) {
+        // Cast to unsigned char to prevent undefined behavior with negative char values
+        signer_name->labels[i] = (char)tolower((unsigned char)signer_name->labels[i]);
+    }
+    signer_name->labels[signer_name->length] = '\0';
+
     return signer_name;
 }
 
@@ -231,7 +260,7 @@ pqalgo_verify_rrsig_mtl_raw(unsigned char *sig, size_t siglen,
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
 
-    if (mtllib_buffer_initialize(&auth_buffer, siglen-1, &sig[1]) != MTLLIB_OK) {
+    if (mtllib_buffer_initialize(&auth_buffer, siglen, sig) != MTLLIB_OK) {
         return LDNS_STATUS_MEM_ERR;
     }
     if (mtllib_sig_buffer_get_sid(auth_buffer, hash_size, &sid) != MTLLIB_OK) {
@@ -263,6 +292,8 @@ pqalgo_verify_rrsig_mtl_raw(unsigned char *sig, size_t siglen,
 
     mtllib_buffer_free(rrset_buff);
     mtllib_buffer_free(auth_buffer);
+    mtllib_buffer_free(ladder);
+    mtllib_key_free(mtl_ctx);
     free(signer_name);
 
     if (result == MTLLIB_NO_LADDER) {
@@ -314,10 +345,10 @@ pqalgo_verify_rrsig_mtl_ladder(unsigned char *sig, size_t siglen,
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
 
-    if (mtllib_buffer_initialize(&auth_buffer, siglen-1, &sig[1]) != MTLLIB_OK) {
+    if (mtllib_buffer_initialize(&auth_buffer, siglen, sig) != MTLLIB_OK) {
         return LDNS_STATUS_MEM_ERR;
     }
-    auth_buffer->buffer_position = siglen-1;
+    auth_buffer->buffer_position = siglen;
     if (mtllib_sig_buffer_get_sid(auth_buffer, hash_size, &sid) != MTLLIB_OK) {
         return LDNS_STATUS_MEM_ERR;
     }
@@ -340,7 +371,12 @@ pqalgo_verify_rrsig_mtl_ladder(unsigned char *sig, size_t siglen,
     // extend the mtllib_buffer to change the starting point
     mtllib_buffer_free(auth_buffer);
     
-    size_t ladder_offset = 1+condensed_len;
+    size_t ladder_offset = condensed_len;
+   if (ladder_offset >= siglen) { 
+        // condensed only, no signed ladder present
+        mtllib_key_free(mtl_ctx);
+        return LDNS_STATUS_CRYPTO_BOGUS;
+    }    
     if (mtllib_buffer_initialize(&ladder_buffer, siglen-ladder_offset, &sig[ladder_offset]) != MTLLIB_OK) {
         return LDNS_STATUS_MEM_ERR;
     }
@@ -368,49 +404,6 @@ pqalgo_verify_rrsig_mtl_ladder(unsigned char *sig, size_t siglen,
 }
 
 /**
- * Verify the rrsig on a raw PQC signature from libOQS
- * @param sig: Pointer to the signature buffer.
- * @param sig_len: Length of the signature buffer.
- * @param rrset: Pointer to the rrset buffer with the raw sig.
- * @param key: Pointer to the key buffer.
- * @param keylen: Length of the key buffer.
- * @param algo: Algorithm used to sign the rrsig.
- * @return LDNS_STATUS_OK if it verifies,
- *         LDNS_STATUS_CRYPTO_BOGUS if not
- */
-uint8_t pqalgo_verify_rrsig_oqs_raw(unsigned char* sig, size_t siglen,
-                                    sldns_buffer* rrset,
-                                    unsigned char* key, size_t keylen,
-                                    uint8_t algo)
-{
-    (void) keylen;  //suppress unused param warning
-                    //keylen only included for uniformity
-
-    //first figure out the right oqs algorithm string (oqs_alg_id)
-    char* oqs_alg_id = val_algo_get_oqs_str(algo);
-    if(oqs_alg_id == NULL) {
-        log_info("ERROR: Unrecognized algorithm id: %d", algo);
-        return LDNS_STATUS_CRYPTO_BOGUS;        
-    }
-
-    OQS_SIG* oqs_sig = NULL;
-    oqs_sig = OQS_SIG_new(oqs_alg_id);
-
-    uint8_t result = LDNS_STATUS_CRYPTO_BOGUS; //unverified until proven verified
-    if (OQS_SIG_verify( oqs_sig,
-                        sldns_buffer_begin(rrset), sldns_buffer_limit(rrset),
-                        sig, siglen, key) == OQS_SUCCESS) {
-        result = LDNS_STATUS_OK;
-    } else {
-        result = LDNS_STATUS_CRYPTO_BOGUS;
-    }
-
-    OQS_SIG_free(oqs_sig);
-    return result;
-}
-
-
-/**
  * Verify the mtl signature (full, condensed, both)
  * @param buf: The rrsig buffer with the signature in it
  * @param sig: Pointer to the signature buffer.
@@ -435,25 +428,12 @@ uint8_t pqalgo_verify_rrsig(sldns_buffer *buf, unsigned char *sig,
         return sec_status_bogus;
     }
 
-    if (pqalgo_is_liboqs_algorithm(algo))
-    {
-        status = pqalgo_verify_rrsig_oqs_raw(sig, siglen,
-                                             buf,
-                                             key, keylen,
-                                             algo);
-        if (status == LDNS_STATUS_OK) {
-            return sec_status_secure;
-        } else {
-            return sec_status_bogus;
-        }
-        
-    }
-    else if (pqalgo_is_mtl_mode_algorithm(algo))
+    if (pqalgo_is_mtl_mode_algorithm(algo))
     {
         #ifdef PQC_ALGO_MTL_ENABLED
             // If this is a full signature verify the ladder
             //    (if it is not already in cache) and cache it
-            if (pqalgo_verify_mtl_full_signature(sig))
+            if (pqalgo_verify_mtl_full_signature(sig, siglen, algo))
             {
                 signer_name = pqalgo_get_rrsig_signers_name(buf);
 

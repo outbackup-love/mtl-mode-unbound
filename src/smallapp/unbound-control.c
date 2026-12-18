@@ -109,6 +109,16 @@ usage(void)
 	printf("  				That means the caches sizes and\n");
 	printf("  				the number of threads must not\n");
 	printf("  				change between reloads.\n");
+	printf("  fast_reload [+dpv]		reloads the server but only briefly stops\n");
+	printf("  				server processing, keeps cache, and changes\n");
+	printf("  				most options; check unbound-control(8).\n");
+	printf("  		+d		drops running queries to keep consistency\n");
+	printf("  				on changed options while reloading.\n");
+	printf("  		+p		does not pause threads for even faster\n");
+	printf("  				reload but less options are supported\n");
+	printf("  				; check unbound-control(8).\n");
+	printf("  		+v		verbose output, it will include duration needed.\n");
+	printf("  		+vv		more verbose output, it will include memory needed.\n");
 	printf("  stats				print statistics\n");
 	printf("  stats_noreset			peek at statistics\n");
 #ifdef HAVE_SHMGET
@@ -133,6 +143,8 @@ usage(void)
 	printf("  load_cache			load cache from stdin\n");
 	printf("				(not supported in remote unbounds in\n");
 	printf("				multi-process operation)\n");
+	printf("  cache_lookup [+t] <names>	print rrsets and msgs at or under the names\n");
+	printf("		+t		allow tld and root names.\n");
 	printf("  lookup <name>			print nameservers for name\n");
 	printf("  flush [+c] <name>			flushes common types for name from cache\n");
 	printf("  				types:  A, AAAA, MX, PTR, NS,\n");
@@ -143,6 +155,7 @@ usage(void)
 	printf("  				from rr and dnssec caches\n");
 	printf("  flush_bogus [+c]		flush all bogus data\n");
 	printf("  flush_negative [+c]		flush all negative data\n");
+	printf("  flush_ladder		flush the MTL ladder cache\n");
 	printf("  flush_stats 			flush statistics, make zero\n");
 	printf("  flush_requestlist 		drop queries that are worked on\n");
 	printf("  dump_requestlist		show what is worked on by first thread\n");
@@ -203,6 +216,7 @@ usage(void)
 #define PR_UL_NM(str, var) printf("%s."str SQ"%lu\n", nm, (unsigned long)(var));
 #define PR_UL(str, var) printf(str SQ"%lu\n", (unsigned long)(var));
 #define PR_UL_SUB(str, nm, var) printf(str".%s"SQ"%lu\n", nm, (unsigned long)(var));
+#define PR_UL_SUB2(str, num, sub, var) printf(str".%d.%s"SQ"%lu\n", (int)(num), sub, (unsigned long)(var));
 #define PR_TIMEVAL(str, var) printf(str SQ ARG_LL "d.%6.6d\n", \
 	(long long)var.tv_sec, (int)var.tv_usec);
 #define PR_STATSTIME(str, var) printf(str SQ ARG_LL "d.%6.6d\n", \
@@ -222,6 +236,11 @@ static void pr_stats(const char* nm, struct ub_stats_info* s)
 		s->svr.num_queries_cookie_client);
 	PR_UL_NM("num.queries_cookie_invalid",
 		s->svr.num_queries_cookie_invalid);
+	PR_UL_NM("num.queries_discard_timeout",
+		s->svr.num_queries_discard_timeout);
+	PR_UL_NM("num.queries_replyaddr_limit",
+		s->svr.num_queries_replyaddr_limit);
+	PR_UL_NM("num.queries_wait_limit", s->svr.num_queries_wait_limit);
 	PR_UL_NM("num.cachehits",
 		s->svr.num_queries - s->svr.num_queries_missed_cache);
 	PR_UL_NM("num.cachemiss", s->svr.num_queries_missed_cache);
@@ -231,12 +250,13 @@ static void pr_stats(const char* nm, struct ub_stats_info* s)
 	PR_UL_NM("num.expired", s->svr.ans_expired);
 	PR_UL_NM("num.recursivereplies", s->mesh_replies_sent);
 #ifdef USE_DNSCRYPT
-    PR_UL_NM("num.dnscrypt.crypted", s->svr.num_query_dnscrypt_crypted);
-    PR_UL_NM("num.dnscrypt.cert", s->svr.num_query_dnscrypt_cert);
-    PR_UL_NM("num.dnscrypt.cleartext", s->svr.num_query_dnscrypt_cleartext);
-    PR_UL_NM("num.dnscrypt.malformed",
-             s->svr.num_query_dnscrypt_crypted_malformed);
+	PR_UL_NM("num.dnscrypt.crypted", s->svr.num_query_dnscrypt_crypted);
+	PR_UL_NM("num.dnscrypt.cert", s->svr.num_query_dnscrypt_cert);
+	PR_UL_NM("num.dnscrypt.cleartext", s->svr.num_query_dnscrypt_cleartext);
+	PR_UL_NM("num.dnscrypt.malformed",
+		s->svr.num_query_dnscrypt_crypted_malformed);
 #endif /* USE_DNSCRYPT */
+	PR_UL_NM("num.dns_error_reports", s->svr.num_dns_error_reports);
 	printf("%s.requestlist.avg"SQ"%g\n", nm,
 		(s->svr.num_queries_missed_cache+s->svr.num_queries_prefetch)?
 			(double)s->svr.sum_query_list_size/
@@ -247,6 +267,7 @@ static void pr_stats(const char* nm, struct ub_stats_info* s)
 	PR_UL_NM("requestlist.exceeded", s->mesh_dropped);
 	PR_UL_NM("requestlist.current.all", s->mesh_num_states);
 	PR_UL_NM("requestlist.current.user", s->mesh_num_reply_states);
+	PR_UL_NM("requestlist.current.replies", s->mesh_num_reply_addrs);
 #ifndef S_SPLINT_S
 	sumwait.tv_sec = s->mesh_replies_sum_wait_sec;
 	sumwait.tv_usec = s->mesh_replies_sum_wait_usec;
@@ -293,6 +314,9 @@ static void print_mem(struct ub_shm_stat_info* shm_stat,
 	PR_LL("mem.streamwait", s->svr.mem_stream_wait);
 	PR_LL("mem.http.query_buffer", s->svr.mem_http2_query_buffer);
 	PR_LL("mem.http.response_buffer", s->svr.mem_http2_response_buffer);
+#ifdef HAVE_NGTCP2
+	PR_LL("mem.quic", s->svr.mem_quic);
+#endif
 }
 
 /** print histogram */
@@ -313,6 +337,30 @@ static void print_hist(struct ub_stats_info* s)
 			(unsigned long)hist->buckets[i].count);
 	}
 	timehist_delete(hist);
+}
+
+/**
+ * print stats of upstream responses with RRSIGs for one bin,
+ * * nm is the algorithm and number of RRSIGs, like 8.2 or mixed.2
+ * For part of MTL cohort study. */
+static void
+print_rrsig_count(const char* nm, struct ub_rrsig_count_stats* e, 
+	int print_rrsigs)
+{
+	printf("upstream.rrsig.algset.%s.responses"SQ"%lu\n", nm, 
+		(unsigned long)e->responses);
+	if (print_rrsigs) {
+		printf("upstream.rrsig.algset.%s.rrsigs"SQ"%lu\n", nm, 
+			(unsigned long)e->rrsigs);		
+	}
+	printf("upstream.rrsig.algset.%s.bytes"SQ"%lu\n", nm, 
+		(unsigned long)e->bytes);
+	printf("upstream.rrsig.algset.%s.rrsig_bytes"SQ"%lu\n", nm, 
+		(unsigned long)e->rrsig_bytes);		
+	printf("upstream.rrsig.algset.%s.max_bytes"SQ"%lu\n", nm, 
+		(unsigned long)e->max_bytes);
+	printf("upstream.rrsig.algset.%s.tcp"SQ"%lu\n", nm, 
+		(unsigned long)e->tcp);		
 }
 
 /** print extended */
@@ -359,6 +407,9 @@ static void print_extended(struct ub_stats_info* s, int inhibit_zero)
 	PR_UL("num.query.tls_resume", s->svr.qtls_resume);
 	PR_UL("num.query.ipv6", s->svr.qipv6);
 	PR_UL("num.query.https", s->svr.qhttps);
+#ifdef HAVE_NGTCP2
+	PR_UL("num.query.quic", s->svr.qquic);
+#endif
 
 	/* flags */
 	PR_UL("num.query.flags.QR", s->svr.qbit_QR);
@@ -389,6 +440,53 @@ static void print_extended(struct ub_stats_info* s, int inhibit_zero)
 	PR_UL("num.answer.secure", s->svr.ans_secure);
 	PR_UL("num.answer.bogus", s->svr.ans_bogus);
 	PR_UL("num.rrset.bogus", s->svr.rrset_bogus);
+	PR_UL("num.valops", s->svr.val_ops);
+	
+	// For part of MTL cohort study.
+	for(i=0; i<UB_STATS_ALGO_NUM; i++) {
+		if (inhibit_zero && s->svr.val_ops_algo[i] == 0) {
+			continue;
+		}
+		printf("num.valops.alg.%d"SQ"%lu\n", i, 
+			(unsigned long)s->svr.val_ops_algo[i]);
+		printf("time.valops.alg.%d"SQ ARG_LL "d.%9.9d\n", i,
+			s->svr.val_time_algo_nanosec[i]/1000000000LL,
+			(int)(s->svr.val_time_algo_nanosec[i]%1000000000LL));
+	}
+	/* upstream response with RRSIGs, per algorithm and then the responses
+	 * with mixed algorithms, binned by number of RRSIGs */
+	for(i=0; i<=UB_STATS_ALGO_NUM; i++) {
+		struct ub_rrsig_count_stats* bins = (i < UB_STATS_ALGO_NUM ?
+			s->svr.rrsig_resp[i] : s->svr.rrsig_resp_mixed);
+		char algnm[16], nm[64];
+		int c;
+		if(i<UB_STATS_ALGO_NUM) {
+			snprintf(algnm, sizeof(algnm), "%d", i);
+		} else {
+			snprintf(algnm, sizeof(algnm), "mixed");
+		}
+		for(c=0; c<UB_STATS_RRSIG_COUNT_NUM; c++) {
+			int last = (c == UB_STATS_RRSIG_COUNT_NUM-1);
+			if(bins[c].responses == 0) {
+				continue;
+			}
+			if(last) {
+				snprintf(nm, sizeof(nm), "%s.%dplus", algnm, c+1);
+			} else {
+				snprintf(nm, sizeof(nm), "%s.%d", algnm, c+1);
+			}
+			print_rrsig_count(nm, &bins[c], last);
+		}
+	}
+	for(i=0; i<UB_STATS_ALGO_NUM; i++) {
+		if (inhibit_zero && s->svr.rrsig_alg_count[i] == 0) {
+			continue;
+		}
+		PR_UL_SUB2("upstream.rrsig.alg", i, "rrsigs", s->svr.rrsig_alg_count[i]);
+		PR_UL_SUB2("upstream.rrsig.alg", i, "rrsig_bytes", 
+			s->svr.rrsig_alg_bytes[i]);
+	}
+
 	PR_UL("num.query.aggressive.NOERROR", s->svr.num_neg_cache_noerror);
 	PR_UL("num.query.aggressive.NXDOMAIN", s->svr.num_neg_cache_nxdomain);
 	/* threat detection */
@@ -1026,12 +1124,20 @@ int main(int argc, char* argv[])
 #else
 	OPENSSL_init_crypto(OPENSSL_INIT_ADD_ALL_CIPHERS
 		| OPENSSL_INIT_ADD_ALL_DIGESTS
-		| OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL);
+		| OPENSSL_INIT_LOAD_CRYPTO_STRINGS
+#  if defined(OPENSSL_INIT_NO_LOAD_CONFIG) && defined(UB_ON_WINDOWS)
+		| OPENSSL_INIT_NO_LOAD_CONFIG
+#  endif
+		, NULL);
 #endif
 #if OPENSSL_VERSION_NUMBER < 0x10100000 || !defined(HAVE_OPENSSL_INIT_SSL)
 	(void)SSL_library_init();
 #else
-	(void)OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS, NULL);
+	(void)OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS
+#  if defined(OPENSSL_INIT_NO_LOAD_CONFIG) && defined(UB_ON_WINDOWS)
+		| OPENSSL_INIT_NO_LOAD_CONFIG
+#  endif
+		, NULL);
 #endif
 
 	if(!RAND_status()) {

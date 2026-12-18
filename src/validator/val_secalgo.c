@@ -52,7 +52,6 @@
 #include "sldns/sbuffer.h"
 
 #include <mtllib/mtl.h>
-#include <oqs/sig.h>
 
 #if !defined(HAVE_SSL) && !defined(HAVE_NSS) && !defined(HAVE_NETTLE)
 #error "Need crypto library to do digital signature cryptography"
@@ -558,9 +557,18 @@ setup_key_digest(int algo, EVP_PKEY** evp_key, const EVP_MD** digest_type,
 	unsigned char* key, size_t keylen)
 {
 	// Handle the PQC Algorithms Here...
-	if(pqalgo_is_post_quantum_algorithm(algo)) {
+	if(pqalgo_is_mtl_mode_algorithm(algo)) {
 		// Nothing to do here as it is handled in verify_canonrrset
-		verbose(VERB_QUERY, "verify: Using PQ / PQ-MTL Algorithms %d", algo);
+		verbose(VERB_QUERY, "verify: Using PQ-MTL Algorithms %d", algo);
+		return 1;
+	}
+	if (pqalgo_is_openssl_algorithm(algo)) {
+		*evp_key = EVP_PKEY_new_raw_public_key_ex(NULL, pqalgo_get_openssl_name(algo), NULL, key, keylen);
+		if (!*evp_key) {
+			verbose(VERB_QUERY, "verify: unable to load PQC key (alg %d, len %u)", algo, (unsigned)keylen);
+			return 0;
+		}
+		*digest_type = NULL;
 		return 1;
 	}
 
@@ -762,11 +770,9 @@ verify_canonrrset(sldns_buffer* buf, int algo, unsigned char* sigblock,
 	if((algo == LDNS_DSA || algo == LDNS_DSA_NSEC3) &&(fake_dsa||fake_sha1))
 		return sec_status_secure;
 #endif
-#ifndef USE_SHA1
 	if(fake_sha1 && (algo == LDNS_DSA || algo == LDNS_DSA_NSEC3 || algo == LDNS_RSASHA1 || algo == LDNS_RSASHA1_NSEC3))
 		return sec_status_secure;
-#endif
-	
+
 	if(!setup_key_digest(algo, &evp_key, &digest_type, key, keylen)) {
 		verbose(VERB_QUERY, "verify: failed to setup key");
 		*reason = "use of key for crypto failed";
@@ -802,7 +808,7 @@ verify_canonrrset(sldns_buffer* buf, int algo, unsigned char* sigblock,
 	}
 #endif /* USE_ECDSA */
 
-	if(pqalgo_is_post_quantum_algorithm(algo)) {
+	if(pqalgo_is_mtl_mode_algorithm(algo)) {
 		uint8_t stat = pqalgo_verify_rrsig(buf, sigblock, sigblock_len, key, keylen, algo, env);
 		return stat;
 	}
@@ -1896,9 +1902,9 @@ _verify_nettle_rsa(sldns_buffer* buf, unsigned int digest_size, char* sigblock,
 	}
 	mod_offset = exp_offset + exp_len;
 	nettle_rsa_public_key_init(&pubkey);
-	pubkey.size = keylen - mod_offset;
 	nettle_mpz_set_str_256_u(pubkey.e, exp_len, &key[exp_offset]);
-	nettle_mpz_set_str_256_u(pubkey.n, pubkey.size, &key[mod_offset]);
+	nettle_mpz_set_str_256_u(pubkey.n, keylen - mod_offset, &key[mod_offset]);
+	pubkey.size = nettle_mpz_sizeinbase_256_u(pubkey.n);
 
 	/* Digest content of "buf" and verify its RSA signature in "sigblock"*/
 	nettle_mpz_init_set_str_256_u(signature, sigblock_len, (uint8_t*)sigblock);

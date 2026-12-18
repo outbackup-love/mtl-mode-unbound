@@ -42,16 +42,15 @@ RUN mkdir -p /usr/local/app
 WORKDIR /usr/local/app
 
 #######################################
-# Build the LDNS Library with the PQC extensions
+# Build the Unbound Library with the PQC extensions
 #######################################
 COPY ./src /usr/local/app
 
 RUN libtoolize -ci && \
     autoreconf -fi && \
     ldconfig -v && \
-    ./configure --prefix=/usr/local --enable-pqc-algo-fl-dsa --enable-pqc-algo-ml-dsa --enable-pqc-algo-slh-dsa-sha2 \
-                --enable-pqc-algo-slh-dsa-shake --enable-pqc-algo-mayo-1 --enable-pqc-algo-mayo-2 \
-                --enable-pqc-algo-snova --enable-pqc-algo-mtl-mode && \
+    ./configure --prefix=/usr/local --enable-pqc-algo-ml-dsa \
+                --enable-pqc-algo-slh-dsa-shake --enable-pqc-algo-mtl-mode && \
     make && \
     make install
 

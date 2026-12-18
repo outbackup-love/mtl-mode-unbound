@@ -45,6 +45,7 @@
 #ifndef VALIDATOR_VAL_PQALGO_H
 #define VALIDATOR_VAL_PQALGO_H
 #include <mtllib/mtl.h>
+#include <openssl/obj_mac.h>
 
 #include "config.h"
 /* packed_rrset on top to define enum types (forced by c99 standard) */
@@ -68,7 +69,8 @@ uint8_t pqalgo_is_post_quantum_algorithm(int algo);
 uint8_t pqalgo_is_mtl_mode_algorithm(int algo);
 uint16_t pqalgo_get_mtl_sec_param(int algo);
 size_t  pqalgo_get_pqc_key_size(int algo);
-uint8_t pqalgo_is_liboqs_algorithm(int algo);
+uint8_t pqalgo_is_openssl_algorithm(int algo);
+const char* pqalgo_get_openssl_name(int algo);
 
 uint8_t pqalgo_verify_rrsig(sldns_buffer *buf, unsigned char *sig, size_t siglen,
                             unsigned char *key, size_t keylen, uint8_t algo,
@@ -82,10 +84,8 @@ uint8_t pqalgo_verify_rrsig_mtl_ladder(unsigned char *sig, size_t siglen,
                                uint8_t algo, struct module_env* env,
                                struct domain_name *signer_name);
 
-void pqalgo_mtl_ladder_cache_clear(void);
-
 /* Internal Functions that may be useful elsewhere */
-uint8_t pqalgo_verify_mtl_full_signature(unsigned char *sig);
+uint8_t pqalgo_verify_mtl_full_signature(unsigned char *sig, size_t siglen, uint8_t algo_id);
 struct domain_name * pqalgo_get_rrsig_signers_name(sldns_buffer *rrset);
 
 #endif /* VALIDATOR_VAL_PQALGO_H */

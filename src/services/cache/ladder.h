@@ -55,6 +55,8 @@ struct config_file;
 
 // Current max supported sigtags = 16; each sigtag length = 40 octets
 #define SIGTAG_MAX_LEN (8 * (32 + 8)) 
+// max depth to search for
+#define SIGTAG_MAX_NAMES 6
 
 /********************************************
  * Structures for the ladder caches
@@ -240,4 +242,14 @@ uint8_t ladder_cache_is_ladder_equal(MTLLIB_BUFFER *ladder_one, MTLLIB_BUFFER *l
 uint8_t
 ladder_cache_build_sigtag(struct ladder_cache *l, size_t hash_size, struct domain_name *signer_name, MTLLIB_BUFFER *option_data);
 
+
+/**
+ * Get the maximum covered index from the specific ladder buffer
+ *
+ * @param ladder_buff: reference ladder buffer pointer
+ * @param hash_size: length in bytes of the hash (aka security parameter)
+ * @param right_index: pointer to fill with the index value
+ * @return: 0 on success or 1 on failure
+ */
+int ladder_buffer_get_right_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size, MTL_INDEX *right_index);
 #endif /* SERVICES_CACHE_LADDER_H */
